@@ -25,8 +25,9 @@ is actually receiving a point cloud and the ZED wrapper is actually publishing o
 corresponding legacy binaries will simply block waiting for that first message, exactly as they
 already block waiting for a TCP connection.
 
-octomap_server's `frame_id` below MUST be set to whatever frame the camera's own driver/wrapper
-publishes as its stable, start-anchored world frame -- octomap_to_voxelmap does not track vehicle
+octomap_server's `frame_id` (config/octomap_params.yaml) MUST be set to whatever frame the
+camera's own driver/wrapper publishes as its stable, start-anchored world frame --
+octomap_to_voxelmap does not track vehicle
 pose itself, it relies on octomap_server having already transformed points into that frame via
 tf, so that frame's origin is the vehicle's start location. Confirmed against this system's live
 ZED wrapper as "odom" (it publishes a dynamic odom -> zed_camera_link tf and never publishes a
@@ -50,63 +51,95 @@ executable. constraint_generation additionally needs libatlas-base-dev, libsdpa-
 libmumps-seq-dev, and liblapack-dev installed before it will build and link.
 """
 
+import glob
 import os
 
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess
+from launch.actions import DeclareLaunchArgument, ExecuteProcess
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 # This file installs to <workspace>/install/tactical_ugv_autonomous_stack/share/
 # tactical_ugv_autonomous_stack/launch/bridge_nodes.launch.py -- six directories up from here is
-# <workspace>, and the legacy binaries always live under
-# <workspace>/tactical_ugv_autonomous_stack/src/<package>/build/, regardless of which machine or
-# path the workspace was cloned to.
+# <workspace>. The legacy binaries live under <stack_src>/<package>/build/, where <stack_src> is
+# the package's own src/ directory. Where that is relative to <workspace> depends on how the repo
+# was checked out, so a few layouts are tried (first match wins):
+#   1. $TACTICAL_UGV_STACK_SRC, if set (explicit override, always wins)
+#   2. <workspace>/tactical_ugv_autonomous_stack/src           (workspace root IS the repo root)
+#   3. <workspace>/src/<repo>/tactical_ugv_autonomous_stack/src (repo cloned inside <workspace>/src)
+#   4. <workspace>/src/tactical_ugv_autonomous_stack/src       (package placed directly in src)
 _THIS_FILE = os.path.abspath(__file__)
 _WORKSPACE_ROOT = os.path.abspath(os.path.join(_THIS_FILE, *([os.pardir] * 6)))
-_STACK_SRC = os.path.join(_WORKSPACE_ROOT, 'tactical_ugv_autonomous_stack', 'src')
 
-if not os.path.isdir(os.path.join(_STACK_SRC, 'trajectory_planner')):
+
+def _find_stack_src():
+    candidates = []
+    override = os.environ.get('TACTICAL_UGV_STACK_SRC')
+    if override:
+        candidates.append(override)
+    candidates.append(os.path.join(_WORKSPACE_ROOT, 'tactical_ugv_autonomous_stack', 'src'))
+    candidates += sorted(glob.glob(
+        os.path.join(_WORKSPACE_ROOT, 'src', '*', 'tactical_ugv_autonomous_stack', 'src')))
+    candidates.append(os.path.join(_WORKSPACE_ROOT, 'src', 'tactical_ugv_autonomous_stack', 'src'))
+
+    for candidate in candidates:
+        if os.path.isdir(os.path.join(candidate, 'trajectory_planner')):
+            return candidate
+
     raise RuntimeError(
-        "bridge_nodes.launch.py could not find the legacy binaries' source tree at "
-        f"'{_STACK_SRC}' (derived from this launch file's own path, "
-        f"'{_THIS_FILE}'). If the install layout ever changes, adjust the "
-        "os.pardir count above to match."
+        "bridge_nodes.launch.py could not find the legacy binaries' source tree. Looked for a "
+        "'trajectory_planner' directory in: " + ', '.join(f"'{c}'" for c in candidates) +
+        f" (workspace root derived from this launch file's own path, '{_THIS_FILE}'). Set "
+        "TACTICAL_UGV_STACK_SRC to the tactical_ugv_autonomous_stack/src directory, or adjust "
+        "the os.pardir count above if the install layout changed."
     )
+
+
+_STACK_SRC = _find_stack_src()
+
+_SHARE_DIR = get_package_share_directory('tactical_ugv_autonomous_stack')
+_OCTOMAP_PARAMS = os.path.join(_SHARE_DIR, 'config', 'octomap_params.yaml')
+_OCTOMAP_RVIZ = os.path.join(_SHARE_DIR, 'config', 'octomap.rviz')
 
 
 def generate_launch_description():
     return LaunchDescription([
+        # Odometry that zed_odom_to_legacy_pose turns into /ugv/pose. Defaults to the Gazebo sim's
+        # ros2_control diff_drive odometry, since the sim's plain /odom topic never carries data.
+        # On the real vehicle pass odom_topic:=/zed/zed_node/odom (the ZED wrapper's odometry).
+        DeclareLaunchArgument('odom_topic', default_value='/zed/zed_node/odom'),
+
+        # Sim clock for octomap_server and RViz only (the sim's clouds and tf carry /clock stamps).
+        # On the real vehicle pass use_sim_time:=false.
+        DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument('rviz', default_value='true'),
+
         # --- Perception: point cloud -> octree -> fixed dense VoxelMap on /ugv/map ---
+        # Parameters (config/octomap_params.yaml) are the ones verified against the Gazebo sim with
+        # articubot_one's octomap.launch.py: frame_id odom, 0.05m resolution, 5m range, z cropped to
+        # 0.02..2.0m to keep the floor out. NOTE: octomap_to_voxelmap samples this octree on its own
+        # fixed 0.2m grid (kResolution), so each 0.2m VoxelMap cell reads only the 0.05m leaf at its
+        # center -- set resolution back to 0.2 here if the legacy planners need every hit counted.
         Node(
             package='octomap_server',
             executable='octomap_server_node',
             name='octomap_server',
             output='screen',
-            parameters=[{
-                'resolution': 0.2,
-                # Confirmed against the live ZED wrapper's actual TF tree: it publishes odom as
-                # the dynamic world frame (odom -> zed_camera_link -> ... -> camera optical
-                # frames), and never publishes a base_link frame at all. octomap_server would
-                # otherwise silently fail to transform every point cloud and never insert any
-                # points, since canTransform() to a nonexistent frame always fails.
-                'frame_id': 'odom',
-                # Matches octomap_to_voxelmap's world<->voxel convention, which is in turn
-                # matched to the legacy planner binaries' own (goal_generation/octree.h,
-                # path_planner/LPAstar.cpp): corner-anchored at the vehicle's start, 0 to +20m
-                # horizontally, 0 to +6m vertically -- NOT centered on start. A previous version
-                # cropped -10..+10 here (centered), which silently discarded real detections
-                # beyond 10m even after octomap_to_voxelmap was fixed to expect up to 20m.
-                'pointcloud_min_x': 0.0,
-                'pointcloud_max_x': 20.0,
-                'pointcloud_min_y': 0.0,
-                'pointcloud_max_y': 20.0,
-                'pointcloud_min_z': 0.0,
-                'pointcloud_max_z': 6.0,
-            }],
+            parameters=[_OCTOMAP_PARAMS, {'use_sim_time': LaunchConfiguration('use_sim_time')}],
             remappings=[
                 # MUST match whatever topic the camera driver publishes its point cloud on.
                 ('cloud_in', '/zed/zed_node/point_cloud/cloud_registered'),
             ],
+        ),
+        Node(
+            package='rviz2',
+            executable='rviz2',
+            name='rviz2',
+            arguments=['-d', _OCTOMAP_RVIZ],
+            parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time')}],
+            condition=IfCondition(LaunchConfiguration('rviz')),
         ),
         Node(
             package='tactical_ugv_autonomous_stack',
@@ -119,6 +152,7 @@ def generate_launch_description():
             executable='zed_odom_to_legacy_pose',
             name='zed_odom_to_legacy_pose',
             output='screen',
+            # parameters=[{'odom_topic': LaunchConfiguration('odom_topic')}],
         ),
 
         # --- Actuation: /ugv/control_sequence -> /drive for the f1tenth stack's ackermann_mux.

@@ -17,6 +17,13 @@
 // are. If you re-derive this mapping, re-derive it from the legacy code's own convention, not
 // from what seems geometrically natural for the new ROS2 side.
 //
+// Empty octomap: octomap_server publishes nothing while its octree is empty (e.g. the camera only
+// sees floor, which is cropped out), which would leave every legacy binary blocked waiting for its
+// first map. Until the first octomap_binary arrives, this node publishes an all-unknown map (plus
+// the forced boundary ring) on a timer instead. Unknown is not occupied: LPA* and
+// constraint_generation only treat 3 as an obstacle, and the boundary ring gives goal_generation
+// the explored cells it needs to run.
+//
 // Cell coding: 1 = free, 3 = occupied (the only two codes any legacy binary's live code path
 // checks), 0 = unknown/unobserved. Unknown is a real third state, not a placeholder -- without
 // it, goal_generation's frontier-exploration term (mu_prox/mu_max blend, see octree.h) has
@@ -25,6 +32,7 @@
 // entire map outright if any boundary voxel isn't 2 or 3 (goal_generation.cpp).
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <tuple>
@@ -40,7 +48,7 @@ namespace
 constexpr int kGridX = 100;   // i: horizontal, start-anchored, 0 to +20m
 constexpr int kGridY = 30;    // j: vertical, start height is the floor, 0 to +6m
 constexpr int kGridZ = 100;   // k: horizontal, start-anchored, 0 to +20m
-constexpr double kResolution = 0.2;
+constexpr double kResolution = 0.05;
 constexpr std::size_t kBufferSize = static_cast<std::size_t>(kGridX) * kGridY * kGridZ;
 static_assert(
 	kBufferSize == std::tuple_size<decltype(tactical_ugv_autonomous_stack::msg::VoxelMap::data)>::value,
@@ -64,6 +72,7 @@ public:
 	{
 		this->declare_parameter<std::string>("octomap_topic", "octomap_binary");
 		this->declare_parameter<std::string>("map_topic", "/ugv/map");
+		this->declare_parameter<double>("empty_map_rate_hz", 10.0);
 
 		const std::string octomap_topic = this->get_parameter("octomap_topic").as_string();
 		const std::string map_topic = this->get_parameter("map_topic").as_string();
@@ -75,8 +84,15 @@ public:
 			octomap_topic, rclcpp::QoS(1),
 			[this](const octomap_msgs::msg::Octomap::SharedPtr msg) {on_octomap(msg);});
 
+		const double empty_map_rate_hz = this->get_parameter("empty_map_rate_hz").as_double();
+		empty_map_timer_ = this->create_wall_timer(
+			std::chrono::duration<double>(1.0 / empty_map_rate_hz),
+			[this]() {publish_map(nullptr);});
+
 		RCLCPP_INFO(get_logger(), "Subscribed to [%s], publishing VoxelMap on [%s]",
 			octomap_topic.c_str(), map_topic.c_str());
+		RCLCPP_INFO(get_logger(), "Publishing an empty map at %.1f Hz until the first octomap arrives",
+			empty_map_rate_hz);
 	}
 
 private:
@@ -93,6 +109,18 @@ private:
 			return;
 		}
 
+		if (empty_map_timer_) {
+			empty_map_timer_->cancel();
+			empty_map_timer_.reset();
+			RCLCPP_INFO(get_logger(), "First octomap received, stopped publishing the empty map");
+		}
+
+		publish_map(tree);
+	}
+
+	// Builds and publishes the VoxelMap from tree, or an all-unknown map when tree is null.
+	void publish_map(const octomap::OcTree * tree)
+	{
 		tactical_ugv_autonomous_stack::msg::VoxelMap map_msg;
 		map_msg.header.stamp = this->now();
 		map_msg.header.frame_id = "odom";
@@ -109,7 +137,8 @@ private:
 					const double x_world = (i + 0.5) * kResolution;
 
 					int8_t code = kUnknown;
-					octomap::OcTreeNode * node = tree->search(x_world, y_world, z_world);
+					octomap::OcTreeNode * node =
+						tree != nullptr ? tree->search(x_world, y_world, z_world) : nullptr;
 					if (node != nullptr) {
 						code = tree->isNodeOccupied(node) ? kOccupied : kFree;
 					}
@@ -138,6 +167,7 @@ private:
 
 	rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr octomap_sub_;
 	rclcpp::Publisher<tactical_ugv_autonomous_stack::msg::VoxelMap>::SharedPtr map_pub_;
+	rclcpp::TimerBase::SharedPtr empty_map_timer_;
 };
 
 int main(int argc, char ** argv)

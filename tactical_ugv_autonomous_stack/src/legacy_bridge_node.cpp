@@ -433,6 +433,7 @@ void LegacyBridgeNode::run_goal_to_server(SocketDesc desc)
 			if (decode_legacy_csv(buffer, 'G', values) && values.size() >= 3) {
 				geometry_msgs::msg::PointStamped msg;
 				msg.header.stamp = this->now();
+				msg.header.frame_id = "odom";
 				msg.point.x = values[0];
 				msg.point.y = values[1];
 				msg.point.z = values[2];
@@ -463,12 +464,16 @@ void LegacyBridgeNode::run_path_to_server(SocketDesc desc)
 			if (decode_legacy_csv(buffer, 'P', values) && values.size() >= 3 && values.size() % 3 == 0) {
 				nav_msgs::msg::Path msg;
 				msg.header.stamp = this->now();
-				msg.header.frame_id = "map";
+				msg.header.frame_id = "odom";
+				// LPA* builds its cells from (pose[1], pose[0]) (LPAstar.cpp xstart/ystart) and writes the
+				// path out in that cell order, so each point arrives as (y, x, z). Swap back to (x, y, z)
+				// so /ugv/path matches /ugv/pose -- fmpc_uncut (the only path consumer, via
+				// trajectory_planner_bridge) uses pose[0], pose[1] directly as x, y.
 				for (size_t i = 0; i + 2 < values.size(); i += 3) {
 					geometry_msgs::msg::PoseStamped pose_stamped;
 					pose_stamped.header = msg.header;
-					pose_stamped.pose.position.x = values[i];
-					pose_stamped.pose.position.y = values[i + 1];
+					pose_stamped.pose.position.x = values[i + 1];
+					pose_stamped.pose.position.y = values[i];
 					pose_stamped.pose.position.z = values[i + 2];
 					pose_stamped.pose.orientation.w = 1.0;
 					msg.poses.push_back(pose_stamped);

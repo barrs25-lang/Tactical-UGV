@@ -24,6 +24,11 @@ const int grid_x = 100;
 const int grid_y = 30;
 const int grid_z = 100;
 
+// Fixed goal height [m] for the ground vehicle. The octree picks goals anywhere in the 3D map (it
+// was written for a quadrotor), so the vertical component (index 2) is clamped to this after
+// every octree pass. 0.4m is voxel layer 2, above the 0.02m floor crop and below 1m obstacles.
+const float goal_height = 0.4;
+
 int post_map[grid_x][grid_y][grid_z]; 
 
 // Constructor
@@ -1444,6 +1449,9 @@ void GOAL_GENERATION::octree_thread(const string& param_file_name, LOGGER* log)
 					cout << "goal_orientation: " << goal_orientation.transpose() << endl;
 					// Create an octree and compute a goal position
 					Octree ocTree(explored_points, binExploredCapacity, pet, binOccupiedCapacity, minEdgeSize, maxEdgeSize, muProx, &r, "normal", &exM, &quad_position, &octree_binVertices, &numBins, &octree_goalPosition, local_map, firstOctree, &goal_history, &foundPreviousGoal, &quad_attitude);
+
+					// Keep the goal at the vehicle's fixed goal height
+					octree_goalPosition(0,2) = goal_height;
 					
 					for (int k = 0; k < grid_z; k++) 
 					{

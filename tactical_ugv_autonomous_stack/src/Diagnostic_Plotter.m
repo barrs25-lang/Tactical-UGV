@@ -50,12 +50,14 @@ disp('C{5} = Dgnstc_TRAJECTORY_PLANNER_POLICY_DATA_Log.txt')
 
 %% Convert to mat formatting for plotter
 % MPC Points to plot
-M_points = 150;
+M_points = 50;
 
 GoalData = cell2mat(C{1}(:,8:9));
 PathData = cell2mat(C{2}(:,2:3));
 TrajectoryData(:,1) = cell2mat(C{3}(1:M_points,1));
 TrajectoryData(:,2) = cell2mat(C{3}(1:M_points,2));
+TrajectoryData(:,3) = cell2mat(C{3}(1:M_points,3));
+TrajectoryData(:,4) = cell2mat(C{3}(1:M_points,4));
 
 %% Star for goal point
 % 1. Define the center coordinate and size of your star
@@ -75,8 +77,8 @@ angles(end) = []; % Remove the duplicate 11th point so it matches the 10 radii
 radii = repmat([r_outer, r_inner], 1, 5);
 
 % Convert polar coordinates to X and Y matrices (Both now have exactly 10 elements)
-x_points = GoalData(1,1) + radii .* cos(angles);
-y_points = GoalData(1,2) + radii .* sin(angles);
+x_points = GoalData(1,2) + radii .* cos(angles);
+y_points = GoalData(1,1) + radii .* sin(angles);
 
 
 %% Plotting
@@ -88,12 +90,13 @@ hold on;
 plot(TrajectoryData(1:M_points,1), TrajectoryData(1:M_points,2), '-b', 'LineWidth', 1.5);
 % Explicitly label your X and Y coordinates so MATLAB accepts the styling pairs
 patch('XData', x_points, 'YData', y_points, 'FaceColor', '#FFD700', 'EdgeColor', '#FF8C00', 'LineWidth', 1.5);
-plot(2.13,3.7,'o','MarkerSize',80,'LineWidth',1.5)
+% plot(2.13,3.7,'o','MarkerSize',60,'LineWidth',1.5)
 xlabel('$x(t)$','Interpreter','latex','FontSize',14);
 ylabel('$y(t)$','Interpreter','latex','FontSize',14);
 title('Open Loop MPC Path Tracking')
-legend('Planned Path','MPC Trajectory','Goal Point','Obstacle','Location','northwest');
+legend('Planned Path','MPC Trajectory','Goal Point','Location','northwest'); %'Obstacle',
 grid on
+
 
 %% Collision avoidance planes (first iteration only)
 % Dgnstc_COLLISION_AVOIDANCE_Log.txt holds one block of rows "a, b, c, d" per constraint-generation
@@ -164,8 +167,29 @@ dy = diff(PathData(:,2));
 s = [0; cumsum(sqrt(dx.^2 + dy.^2))];
 
 % Nearest-point lookup via knnsearch
-idx = knnsearch(PathData, TrajectoryData);
+idx = knnsearch(PathData, [TrajectoryData(:,1),TrajectoryData(:,2)]);
 
 % Calculate orthogonal distance to nearest reference points
-crosstrack_error = sqrt(sum((TrajectoryData - PathData(idx, :)).^2, 2));
+crosstrack_error = sqrt(sum(([TrajectoryData(:,1),TrajectoryData(:,2)] - PathData(idx, :)).^2, 2));
 
+figure('Name','Velocities')
+subplot(3,1,1)
+plot(TrajectoryData(:,3), 'LineWidth', 1.5);
+xlabel('MPC Point');
+ylabel('x-Velocity');
+legend('Linear Velocity','Location','best');
+grid on
+
+subplot(3,1,2)
+plot(TrajectoryData(:,4),'-r','LineWidth', 1.5);
+xlabel('MPC Point');
+ylabel('y-Velocity');
+legend('Linear Velocity','Location','best');
+grid on
+
+subplot(3,1,3)
+plot(crosstrack_error,'--r', 'LineWidth', 1.5);
+xlabel('MPC Point');
+ylabel('CrossTrack Error [m]');
+legend('Error','Location','best');
+grid on

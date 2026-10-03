@@ -181,7 +181,7 @@ void F_MPC_UNCUT::update_weighting_matrices(int segment_number, bool success)
 
 
 // Member function of F_MPC_UNCUT object
-// update_and_discount_weighting_matrices: updates the tilde_R matrix in the cost function and discounts them
+// update_and_discount_weighting_matrices: updates the tilde_R matrix in the cost function and discounts them <-- Elaborate on this based on paper
 // INPUTS: integer representing the segment number
 // OUTPUTS: none
 void F_MPC_UNCUT::update_and_discount_weighting_matrices(int segment_number, bool success)

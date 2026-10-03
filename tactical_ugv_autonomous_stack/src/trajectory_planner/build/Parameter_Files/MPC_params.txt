@@ -84,10 +84,10 @@
 // See Equation 9 of Marshall et al. (1 >= \mu_{10} > 0, \mu_{11} >= 0).
 1.0 10.0
 //////////////////////////////////////////////
-// mu_14: minimum distance from obstacles to fly at speed mu_18
+// mu_14: minimum distance from obstacles to drive at speed mu_18
 1.0
 //////////////////////////////////////////////
-// mu_15: maximum distance from obstacles to fly at speed mu_18
+// mu_15: maximum distance from obstacles to drive at speed mu_18
 2.0
 //////////////////////////////////////////////
 // mu_16: slope of desired speed increase
