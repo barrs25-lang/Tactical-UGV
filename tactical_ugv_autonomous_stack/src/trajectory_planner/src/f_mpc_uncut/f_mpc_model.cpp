@@ -25,6 +25,7 @@ F_MPC_UNCUT::F_MPC_UNCUT()
 	log_f_mpc_policy_data.openLogFile("TRAJECTORY_PLANNER_POLICY_DATA");
 	log_f_mpc_goal_data.openLogFile("TRAJECTORY_PLANNER_GOAL_DATA");
 	log_f_mpc_runtime.openLogFile("TRAJECTORY_PLANNER_RUNTIME");
+	log_f_mpc_diag.openLogFile("TRAJECTORY_PLANNER_DIAG");
 
 	// Additional weighting on the control penalty
 	float _weight = 8.5;
@@ -375,6 +376,8 @@ F_MPC_UNCUT::F_MPC_UNCUT()
 	float delta_T_in, tol_in, alpha_in, beta_in, kappa_in, rho_in, gamma_in, rObs_saturation_in;
 	float mu_10_in, mu_11_in, mu_12_in, mu_13_in;
 	float collisionAvoidanceSoftConstraintOffset_in;
+	float a_brake_in = 1.0;
+	float stride_length_m_in = 1.0, end_direction_blend_in = 0.0;
 	float mu_14_in, mu_15_in, mu_16_in, mu_17_in, mu_18_in, mu_19_in, mu_21_in, mu_22_in, mu_23_in;
 
 	// Declare ints for storing scalar input data
@@ -647,6 +650,28 @@ F_MPC_UNCUT::F_MPC_UNCUT()
 		while(file_line.at(0) == '/' && file_line.at(1) == '/');
 		ss >> collisionAvoidanceSoftConstraintOffset_in;	
 
+		// a_brake (optional, appended later): deceleration used to ramp the goal velocity reference
+		// to zero at the final path waypoint. Older parameter files without it keep the default.
+		// Optional trailing parameters, read in order; each one missing from an older parameter
+		// file keeps its default: a_brake, stride_length_m, end_direction_blend.
+		a_brake_in = mpc_params.a_brake;
+		stride_length_m_in = mpc_params.stride_length_m;
+		end_direction_blend_in = mpc_params.end_direction_blend;
+		{
+			float* optional_params[] = {&a_brake_in, &stride_length_m_in, &end_direction_blend_in};
+			int next_optional = 0;
+			while (next_optional < 3 && getline(file, file_line))
+			{
+				if (file_line.size() == 0 || (file_line.size() >= 2 && file_line.at(0) == '/' && file_line.at(1) == '/'))
+				{
+					continue;
+				}
+				ss.clear(); ss.str(file_line);
+				ss >> *optional_params[next_optional];
+				next_optional++;
+			}
+		}
+
 		//close the parameter file
 		file.close();
 	}
@@ -791,6 +816,9 @@ F_MPC_UNCUT::F_MPC_UNCUT()
 	mpc_params.mu_23 = mu_23_in;
 	mpc_params.nu_X = nu_X_in;
 	mpc_params.collisionAvoidanceSoftConstraintOffset = collisionAvoidanceSoftConstraintOffset_in;
+	mpc_params.a_brake = max(a_brake_in, 0.01f);
+	mpc_params.stride_length_m = max(stride_length_m_in, 0.2f);
+	mpc_params.end_direction_blend = max(0.0f, min(end_direction_blend_in, 1.0f));
 	mpc_params.mu_24 = mu_24_in;
 	mpc_params.bc_epsilon = bc_epsilon_in;
 	mpc_params.centering_soft_constraints = centering_soft_constraints_in;
@@ -868,6 +896,7 @@ F_MPC_UNCUT::F_MPC_UNCUT()
 
 	// Set the R_r_f matrix, quadratic weighting on final position error
 	mpc_params.eig_R_rf = Eigen::Map<Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(R_r_f_in, quadrotor.n, quadrotor.n);
+	mpc_params.eig_R_rf_tilde = mpc_params.eig_R_rf;
 
 	// Set the R_r_lambda matrix, quadratic weighting on coupling 
 	mpc_params.eig_R_r_lambda_tilde =  Eigen::Map<Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> (tilde_R_r_lambda_in, quadrotor.n, quadrotor.m);

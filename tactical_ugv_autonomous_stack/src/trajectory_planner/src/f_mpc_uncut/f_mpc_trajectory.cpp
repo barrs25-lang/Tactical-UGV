@@ -42,6 +42,11 @@ void F_MPC_UNCUT::quit_handler( int sig )
 		string message = "<QUIT HANDLER> TERMINATING AFTER ABORT RAISED\n";
 		int writeStatus = log_f_mpc.writeToLog(message);		
 		printf("\n");
+		fflush(stdout);
+		// Exit immediately and non-zero: lingering here (or in the usleep below) keeps the comm
+		// thread re-sending the last control sequence, which defeats the ackermann node's
+		// staleness watchdog and holds the vehicle on a stale command.
+		_exit(1);
 
 	} // if (sig == SIGABRT)
 
@@ -51,13 +56,14 @@ void F_MPC_UNCUT::quit_handler( int sig )
 		
 		printf("\n");
 		printf("<QUIT HANDLER> TERMINATING AFTER SEGMENTATION FAULT\n");
-		printf("<QUIT HANDLER> PRESS ENTER TO CONTINUE\n");
-		string message = "<QUIT HANDLER> AFTER SEGMENTATION FAULT\n";
+		string message = "<QUIT HANDLER> AFTER SEGMENTATION FAULT -- exiting(1)\n";
 		int writeStatus = log_f_mpc.writeToLog(message);		
-		message = "<QUIT HANDLER> PRESS ENTER TO CONTINUE\n";
-		writeStatus = log_f_mpc.writeToLog(message);		
 		printf("\n");
-		cin.ignore();
+		fflush(stdout);
+		// Previously blocked on cin.ignore() ("PRESS ENTER TO CONTINUE") while the comm thread kept
+		// re-sending the last control sequence, so /drive never went stale and the vehicle was held
+		// on a frozen command. Exit at once and non-zero so the watchdog safe-stops the car.
+		_exit(1);
 
 	} // if (sig == SIGSEGV)
 
@@ -171,6 +177,247 @@ void F_MPC_UNCUT::find_closest_obstacle(Eigen::MatrixXf* temp_goal_pos, int segm
 	cout << "<FMPC> find_closest_obstacle complete" << endl;
 
 } // void F_MPC_UNCUT::find_closest_obstacle(Eigen::MatrixXf* temp_goal_pos, int segment_number)
+
+
+// Member function of F_MPC_UNCUT
+// desired_speed: cruise speed schedule from the clearance to the nearest obstacle (mu_14..mu_19).
+//   clearance <= mu_14           -> mu_17 (too close, creep)
+//   mu_14 < clearance < mu_15    -> mu_17 + mu_16*(clearance - mu_14), capped at mu_18
+//   clearance >= mu_15           -> mu_18
+// and the result is always capped at mu_19 (absolute speed cap, m/s).
+// INPUTS: float clearance (m) between the segment goal and the nearest obstacle point
+// OUTPUTS: desired speed (m/s), >= 0
+float F_MPC_UNCUT::desired_speed(float clearance)
+{
+
+	float v;
+
+	if (clearance <= mpc_params.mu_14)
+	{
+		v = mpc_params.mu_17;
+	}
+	else if (clearance < mpc_params.mu_15)
+	{
+		v = min(mpc_params.mu_17 + mpc_params.mu_16*(clearance - mpc_params.mu_14), mpc_params.mu_18);
+	}
+	else
+	{
+		v = mpc_params.mu_18;
+	}
+
+	return max(0.0f, min(v, mpc_params.mu_19));
+
+} // float F_MPC_UNCUT::desired_speed(float clearance)
+
+
+// Member function of F_MPC_UNCUT
+// set_goal_velocity_reference: sets the velocity part of bomt.X_goal for the current segment.
+// The vehicle should only come to rest at the actual goal (the last waypoint of the path), not at
+// every intermediate segment goal, so:
+//   - if the segment goal is the final path waypoint (or within goal_tolerance of it): v_ref = 0
+//   - otherwise: v_ref = min(desired_speed(clearance), sqrt(2*a_brake*d_final)) along the path
+//     tangent at the segment goal; the sqrt term ramps the reference down smoothly as the final
+//     goal approaches.
+// bomt.X_goal(0:1) must already hold the segment goal position.
+// INPUTS: index of the segment goal in localPath
+// OUTPUTS: none (modifies bomt.X_goal(2:3))
+void F_MPC_UNCUT::set_goal_velocity_reference(int path_index)
+{
+
+	bomt.X_goal(2,0) = 0.0;
+	bomt.X_goal(3,0) = 0.0;
+
+	const int last = localPath.rows() - 1;
+	if (last < 1 || path_index < 0)
+	{
+		return;
+	}
+
+	const float gx = bomt.X_goal(0,0);
+	const float gy = bomt.X_goal(1,0);
+
+	// Straight-line distance from the segment goal to the actual (final) goal
+	const float d_final = hypot(localPath(last,0) - gx, localPath(last,1) - gy);
+
+	// Final goal: come to rest there
+	last_end_dir_x = 0.0f;
+	last_end_dir_y = 0.0f;
+	if (path_index >= last || d_final < mpc_params.goal_tolerance)
+	{
+		return;
+	}
+
+	// Clearance from the segment goal to the nearest obstacle point (planar)
+	float clearance = 1.0e9f;
+	for (int i = 0; i < local_obs.rows(); i++)
+	{
+		clearance = min(clearance, (float)hypot(local_obs(i,0) - gx, local_obs(i,1) - gy));
+	}
+
+	const float v_des = min(desired_speed(clearance), sqrtf(2.0f*mpc_params.a_brake*d_final));
+
+	// End-of-segment direction (L'Afflitto Eq. 3.47b): d_hat = mu18*unit(r_j - r_back) +
+	// (1 - mu18)*unit(r_fwd - r_j), mu18 = end_direction_blend. r_back/r_fwd are taken half a stride
+	// of path length before/after the stride waypoint j rather than the adjacent waypoints, because
+	// the A* path is a 0.2 m grid staircase whose neighbouring points can be 90 degrees apart.
+	const float half_stride = 0.5f*mpc_params.stride_length_m;
+	const int i_fwd = advance_along_path(path_index, half_stride);
+	int i_back = path_index;
+	{
+		float back_arc = 0.0f;
+		while (i_back > 0 && back_arc < half_stride)
+		{
+			back_arc += hypot(localPath(i_back,0) - localPath(i_back-1,0), localPath(i_back,1) - localPath(i_back-1,1));
+			i_back--;
+		}
+	}
+	float tx = 0.0f, ty = 0.0f;
+	{
+		const float mu18 = mpc_params.end_direction_blend;
+		const float bx = localPath(path_index,0) - localPath(i_back,0), by = localPath(path_index,1) - localPath(i_back,1);
+		const float fx = localPath(i_fwd,0) - localPath(path_index,0), fy = localPath(i_fwd,1) - localPath(path_index,1);
+		const float bn = hypot(bx, by), fn = hypot(fx, fy);
+		if (bn > 1.0e-3f) { tx += mu18*bx/bn; ty += mu18*by/bn; }
+		if (fn > 1.0e-3f) { tx += (1.0f - mu18)*fx/fn; ty += (1.0f - mu18)*fy/fn; }
+		// One side missing (path start/end): use whichever direction exists
+		if (hypot(tx, ty) < 1.0e-3f && bn > 1.0e-3f) { tx = bx/bn; ty = by/bn; }
+		if (hypot(tx, ty) < 1.0e-3f && fn > 1.0e-3f) { tx = fx/fn; ty = fy/fn; }
+	}
+	float tn = hypot(tx, ty);
+	if (tn < 1.0e-3f)
+	{
+		tx = gx - quadrotor.X0(0);
+		ty = gy - quadrotor.X0(1);
+		tn = hypot(tx, ty);
+	}
+	if (tn < 1.0e-3f)
+	{
+		return;
+	}
+
+	bomt.X_goal(2,0) = v_des*tx/tn;
+	bomt.X_goal(3,0) = v_des*ty/tn;
+	last_end_dir_x = tx/tn;
+	last_end_dir_y = ty/tn;
+
+	cout << "<FMPC> segment goal velocity reference: v_des=" << v_des << " (clearance=" << clearance
+		<< ", d_final=" << d_final << ")" << endl;
+
+} // void F_MPC_UNCUT::set_goal_velocity_reference(int path_index)
+
+
+// Member function of F_MPC_UNCUT
+// advance_along_path: index of the first localPath waypoint at least `length` of path length past
+// start_index (or the last waypoint if the path ends first). Used for the path stride.
+int F_MPC_UNCUT::advance_along_path(int start_index, float length)
+{
+
+	const int last = localPath.rows() - 1;
+	int i = max(0, min(start_index, last));
+	float arc = 0.0f;
+	while (i < last && arc < length)
+	{
+		arc += hypot(localPath(i+1,0) - localPath(i,0), localPath(i+1,1) - localPath(i,1));
+		i++;
+	}
+	return i;
+
+} // int F_MPC_UNCUT::advance_along_path(int start_index, float length)
+
+
+// Member function of F_MPC_UNCUT
+// log_plan_episode: one EPISODE record per planning episode in Dgnstc_TRAJECTORY_PLANNER_DIAG_Log.txt
+// with the state the plan starts from (X0, measured heading psi=pose[14], yaw rate pose[17]),
+// the first goal, and the full path the episode plans against -- so planned vs path vs pose can
+// be compared offline (the PNG plotter only keeps the latest path).
+void F_MPC_UNCUT::log_plan_episode()
+{
+
+	std::ostringstream s;
+	s << std::fixed << std::setprecision(3);
+	s << "EPISODE plan=" << numTrajectoryPlans
+	  << " X0=" << quadrotor.X0(0) << "," << quadrotor.X0(1) << "," << quadrotor.X0(2) << "," << quadrotor.X0(3)
+	  << " psi=" << pose[14] << " dpsi=" << pose[17]
+	  << " traj_iterator=" << traj_iterator
+	  << " goal=" << goal(0,0) << "," << goal(1,0)
+	  << " path_n=" << localPath.rows() << " path=";
+	for (int i = 0; i < localPath.rows(); i++)
+	{
+		s << localPath(i,0) << "," << localPath(i,1) << (i < localPath.rows()-1 ? ";" : "");
+	}
+	log_f_mpc_diag.writeToLog(s.str());
+
+} // void F_MPC_UNCUT::log_plan_episode()
+
+
+// Member function of F_MPC_UNCUT
+// log_plan_attempt: one ATTEMPT record per fmpcsolve call: segment, goal index/position, velocity
+// reference, solved/accepted flags, the planned positions and velocities, and every hard and soft
+// state-constraint row that is not a big-M placeholder as a,b,c,d (coefficients on x,y,xdot,ydot),
+// bound at step 0, and max over the horizon of (row*x - bound). A row whose max slack is >= -1e-3 is
+// active (it is what holds the plan where it is) and is marked with '*'.
+void F_MPC_UNCUT::log_plan_attempt(int segment_number, int goal_index, bool solved, bool accepted, Eigen::MatrixXf* X)
+{
+
+	std::ostringstream s;
+	s << std::fixed << std::setprecision(3);
+	s << "ATTEMPT plan=" << numTrajectoryPlans << " seg=" << segment_number << " goal_idx=" << goal_index
+	  << " solved=" << solved << " accepted=" << accepted
+	  << " iters=" << last_solve_iters << "/" << mpc_params.num_iterations
+	  << " res_sq=" << std::scientific << last_solve_res << " tol_sq=" << mpc_params.tol_sq << std::fixed
+	  << " converged=" << (last_solve_res < mpc_params.tol_sq)
+	  << " goal=" << bomt.X_goal(0,0) << "," << bomt.X_goal(1,0)
+	  << " vref=" << bomt.X_goal(2,0) << "," << bomt.X_goal(3,0)
+	  // path stride / paper Eq. 3.37-3.47 quantities
+	  << " stride_m=" << mpc_params.stride_length_m << " seg_start_idx=" << seg_start_goal_idx
+	  << " end_dir=" << last_end_dir_x << "," << last_end_dir_y
+	  << " coast_c=" << coast_c << " stage_target=" << bomt.X_goal_stage(0,0) << "," << bomt.X_goal_stage(1,0)
+	  << " discount=" << ((segment_number == 0) ? 1.0f : mpc_params.beta_pl);
+
+	s << " X=";
+	for (int i = 0; i < X->cols(); i++)
+	{
+		s << (*X)(0,i) << "," << (*X)(1,i) << (i < X->cols()-1 ? ";" : "");
+	}
+	s << " V=";
+	for (int i = 0; i < X->cols(); i++)
+	{
+		s << (*X)(2,i) << "," << (*X)(3,i) << (i < X->cols()-1 ? ";" : "");
+	}
+
+	// Constraint rows: Fx (rows x n) with per-step bounds (rows x T)
+	auto dump_rows = [&](const char* tag, const Eigen::MatrixXf& Fx, const Eigen::MatrixXf& bounds)
+	{
+		s << " " << tag << "=";
+		if (Fx.rows() != bounds.rows() || Fx.cols() != X->rows() || bounds.cols() < X->cols())
+		{
+			s << "shape_mismatch";
+			return;
+		}
+		int active = 0;
+		for (int r = 0; r < Fx.rows(); r++)
+		{
+			if (bounds(r,0) >= 999.0f)
+			{
+				continue; // big-M placeholder, never binding
+			}
+			float max_slack = -1.0e9f;
+			for (int j = 0; j < X->cols(); j++)
+			{
+				max_slack = std::max(max_slack, (Fx.row(r)*X->col(j))(0,0) - bounds(r,j));
+			}
+			const bool is_active = max_slack >= -1.0e-3f;
+			active += is_active;
+			s << Fx(r,0) << "," << Fx(r,1) << "," << Fx(r,2) << "," << Fx(r,3) << "," << bounds(r,0) << "," << max_slack << (is_active ? "*" : "") << ";";
+		}
+		s << " " << tag << "_active=" << active;
+	};
+	dump_rows("HARD", quadrotor.eig_Fx_hard, quadrotor.eig_x_hard_bounds);
+	dump_rows("SOFT", quadrotor.eig_Fx_soft, quadrotor.eig_x_soft_bounds);
+
+	log_f_mpc_diag.writeToLog(s.str());
+
+} // void F_MPC_UNCUT::log_plan_attempt(...)
 
 
 void* start_trajectory_planning_thread(F_MPC_UNCUT* f_mpc_uncut)
@@ -322,12 +569,43 @@ void F_MPC_UNCUT::find_new_waypoint(Eigen::MatrixXf* goal, float* xdiff, float* 
 	quad_dir(1) = sin(pose[14]);
 	quad_dir(2) = 0.0;
 
+	// Skip leading waypoints that are close to AND behind the vehicle. The path's first waypoint
+	// is the centre of the vehicle's own grid cell, which can be up to half a cell behind it;
+	// without this the goal search (and its obstacle/ray-trace step-backs below) can settle on
+	// that point and make the MPC plan a reverse move, which control_sequence_to_ackermann clamps
+	// to zero speed. Only waypoints within goal_tolerance + 2 cells are skipped, so a path that
+	// genuinely leads back behind the vehicle (goal behind it) is still followed. first_ahead is
+	// also the floor for the step-backs below.
+	{
+		const float behind_skip_radius = mpc_params.goal_tolerance + 0.4;
+		const float hx = cos(pose[14]);
+		const float hy = sin(pose[14]);
+		while (local_traj_iterator < localPath.rows() - 1)
+		{
+			const float wx = localPath(local_traj_iterator,0) - quadrotor.X0(0);
+			const float wy = localPath(local_traj_iterator,1) - quadrotor.X0(1);
+			if (wx*hx + wy*hy < 0.0 && sqrt(wx*wx + wy*wy) < behind_skip_radius)
+			{
+				local_traj_iterator++;
+			}
+			else
+			{
+				break;
+			}
+		}
+	}
+	const int first_ahead = local_traj_iterator;
+
 	(*xdiff) = quadrotor.X0(0) - localPath(local_traj_iterator,0);
 	(*ydiff) = quadrotor.X0(1) - localPath(local_traj_iterator,1);
 	(*zdiff) = current_position(2) - localPath(local_traj_iterator,2);
 	norm_diff = sqrt((*xdiff)*(*xdiff) + (*ydiff)*(*ydiff) + (*zdiff)*(*zdiff));
 
-	// Search for the first point of the a* output that's 'goal_tolerance' away from the current position
+	// Path stride (L'Afflitto Sec. 3.4.6-3.4.7): the segment-0 goal is the first waypoint at least
+	// stride_length_m of PATH LENGTH past the first waypoint ahead of the vehicle (previously: the first
+	// waypoint more than goal_tolerance away in a straight line).
+	float stride_arc = 0.0;
+	// Search for the first point of the a* output that's one stride away from the current position
 	// Also, find the closest point of the A* output that is in the UAV's direction of motion
 	// TODO:  We cannot assume that the path will never require the UAV to turn around
 	// so make sure that if the closest waypoint is not in the UAV's direction of motion, that the next waypoint 
@@ -348,8 +626,14 @@ void F_MPC_UNCUT::find_new_waypoint(Eigen::MatrixXf* goal, float* xdiff, float* 
 
 		norm_diff = sqrt((*xdiff)*(*xdiff) + (*ydiff)*(*ydiff) + (*zdiff)*(*zdiff));
 
+		if (local_traj_iterator > first_ahead)
+		{
+			stride_arc += hypot(localPath(local_traj_iterator,0) - localPath(local_traj_iterator-1,0),
+			                    localPath(local_traj_iterator,1) - localPath(local_traj_iterator-1,1));
+		}
+
 		// if(( norm_diff > mpc_params.goal_tolerance ) && (quad_dir.dot(yaw_des_dir)) >= 0.0 )
-		if ( norm_diff > mpc_params.goal_tolerance )
+		if ( stride_arc >= mpc_params.stride_length_m )
 		{
 
 			x = floor(quadrotor.X0(0)*5.0 + 0.5);
@@ -398,7 +682,7 @@ void F_MPC_UNCUT::find_new_waypoint(Eigen::MatrixXf* goal, float* xdiff, float* 
 
 						cout << "ray trace did not get to goal!" << endl;
 						local_traj_iterator-=1;
-						local_traj_iterator = max(0,local_traj_iterator);
+						local_traj_iterator = max(first_ahead,local_traj_iterator);
 						foundPoint = true;
 						break;
 
@@ -501,8 +785,8 @@ void F_MPC_UNCUT::find_new_waypoint(Eigen::MatrixXf* goal, float* xdiff, float* 
 			if ( (local_obs.row(i)-(*goal).block(0,0,3,1).transpose()).norm() < 0.2)
 			{
 				cout << "goal coincides with obstacle" << endl;
-				// Step back one point in the path
-				local_traj_iterator--;
+				// Step back one point in the path, but never onto a skipped behind-the-vehicle point
+				local_traj_iterator = max(first_ahead, local_traj_iterator - 1);
 
 				// Update the goal point 
 				if (local_traj_iterator >= 0 && local_traj_iterator < localPath.rows())
@@ -796,7 +1080,7 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 	std::chrono::duration<double> timeElapsed = end_time - current_time;
 	std::chrono::duration<double> timeElapsed1 = end_time1 - current_time1;
 	std::chrono::duration<double> pauseTime = pauseTime_end - pauseTime_start;
-	double waitTime, sleepTime = 2500000;
+	double waitTime, sleepTime = 0;// was 2500000;
 
 	bool g_barrier_violation;
 	int localPathSize, shifted_traj_iterator;
@@ -938,6 +1222,7 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 		pthread_mutex_unlock(&map_lock);
 		
 		get_trajectory_goal();
+		log_plan_episode();
 
 		segmentGoals.conservativeResize(segmentGoals.rows()+1,4*mpc_params.nu_X);
 		segmentGoals(numTrajectoryPlans-1,0) = goal(0,0);
@@ -956,8 +1241,9 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 
 		bomt.X_goal(0,0) = goal(0,0); // x
 		bomt.X_goal(1,0) = goal(1,0); // y
-		bomt.X_goal(2,0) = 0.0;       // target zero xdot at the goal (chi has no heading/z state)
-		bomt.X_goal(3,0) = 0.0;       // target zero ydot at the goal
+		// Velocity reference: cruise speed along the path at intermediate segment goals, zero only
+		// at the final path waypoint (see set_goal_velocity_reference)
+		set_goal_velocity_reference(traj_iterator);
 
 		delete [] mpc_params.P;
 		delete [] mpc_params.h;
@@ -972,18 +1258,16 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 
 		int ii = 0;
 		int iii = 0;
+		// Index (in localPath) of the last successful segment's stride waypoint, and of the current
+		// segment's start waypoint (used to orient compute_box_constraints' corridor)
+		last_success_goal_idx = traj_iterator;
+		seg_start_goal_idx = traj_iterator;
 
 		// if ((Eigen::Map<Eigen::MatrixXf>(current_position.data(),1,3) ).norm() < 0.6)
 		// if ( (Eigen::Map<Eigen::MatrixXf>(current_position.data(),1,3) - localPath.row(localPath.rows()-1)).norm() < 0.6)
 		// {
 
-		while(pthread_mutex_trylock(&trajectory_lock))
-		{
-			usleep(1);
-		}
-		pthread_mutex_unlock(&trajectory_lock);
-		pthread_mutex_lock(&trajectory_lock);
-
+		// trajectory_lock is intentionally NOT held across this segment loop
 			while ( ii < mpc_params.nu_sk )
 			{
 
@@ -993,6 +1277,9 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 				{
 
 					Obj(0,0) = 0.0;
+
+					// Segment 0's dynamics start from the measured vehicle state
+					bomt.X_start = quadrotor.X0;
 
 					temp_goal_pos(0,0) = goal(0,0);	
 					temp_goal_pos(0,1) = goal(1,0);	
@@ -1021,16 +1308,16 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 						find_closest_obstacle(&temp_goal_pos,ii);
 					
 					pthread_mutex_unlock(&map_lock);
-					if (!firstSuccess)
+					// Always rebuild segment 0's weights and stage target for the new episode. Previously
+					// this only ran while !firstSuccess, so after a successful plan segment 0 reused the
+					// previous episode's last-segment weights (already discounted by mu_21^seg) and a
+					// stale target.
+					for (int j = 0; j < mpc_params.T; j++)
 					{
-
-						for (int j = 0; j < mpc_params.T; j++)
-						{
-							g_barrier(j,0) = quadrotor.Fx_max*quadrotor.Fx_max*quadrotor.delta_f_max*quadrotor.delta_f_max;
-						}
-
-						update_weighting_matrices(ii, 1);
+						g_barrier(j,0) = quadrotor.Fx_max*quadrotor.Fx_max*quadrotor.delta_f_max*quadrotor.delta_f_max;
 					}
+
+					update_weighting_matrices(ii, 1);
 
 					while(pthread_mutex_trylock(&constraint_lock))
 					{
@@ -1149,40 +1436,28 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 						iii = 0;
 					}
 
+					// Path stride chaining: this segment's dynamics start from the previous segment's terminal
+					// state (position and velocity), not from the vehicle.
+					bomt.X_start = prev_seg_eig_X[ii-1].col(mpc_params.T-1);
+
 					if (trajectory_plan_success)
 					{
+						// Warm start at the chained initial state (velocity kept, so it matches X_start)
 						for (int j = 0; j < mpc_params.T; j++)
 						{
 							eig_X.col(j) = prev_eig_X.col(mpc_params.T-1);
 							eig_U.col(j) = prev_eig_U.col(mpc_params.T-1);
 						}
-						eig_X.block(2,0,2,mpc_params.T) *= 0;
 					}
 
 					if (trajectory_plan_success)
 					{
 
-						if (traj_iterator+ii+iii >= localPath.rows())
-						{
-							iii = localPath.rows()-traj_iterator-ii-1;
-						}
-						else
-						{
-
-							while ( !( ( localPath.block(traj_iterator+ii+iii,0,1,2).transpose() - eig_X.block(0,mpc_params.T-1,2,1) ).norm() > 0.4 ) )
-							{
-								iii++;
-								// if (traj_iterator+ii+iii >= plannedPath.rows())
-								if (traj_iterator+ii+iii >= localPath.rows())
-								{
-									iii--;
-									break;
-								}
-							}
-
-						}
-
-						shifted_traj_iterator = traj_iterator+ii+iii;
+						// Path stride (L'Afflitto Sec. 3.4.6-3.4.7): this segment aims at the waypoint one
+						// stride_length_m of path length past the previous segment's goal (previously: the
+						// first waypoint >= 3 m in a straight line from the previous segment's end).
+						seg_start_goal_idx = last_success_goal_idx;
+						shifted_traj_iterator = advance_along_path(last_success_goal_idx, mpc_params.stride_length_m);
 						// cout << "shifted_traj_iterator: " << shifted_traj_iterator << endl;
 						// cout << "ii: " << ii << endl;
 						// cout << "iii: " << iii << endl;
@@ -1190,7 +1465,7 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 						if (shifted_traj_iterator < localPath.rows())
 						{
 							goal.block(0,0,3,1) = localPath.row(shifted_traj_iterator).transpose();
-						 	goal(3,0) = atan2(goal(0,0)- localPath(shifted_traj_iterator-1,0), goal(1,0) - localPath(shifted_traj_iterator-1,1)); 		
+						 	goal(3,0) = atan2(goal(0,0)- localPath(max(shifted_traj_iterator-1,0),0), goal(1,0) - localPath(max(shifted_traj_iterator-1,0),1)); 		
 							
 						}
 						else
@@ -1259,8 +1534,9 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 
 						bomt.X_goal(0,0) = goal(0,0); // x
 						bomt.X_goal(1,0) = goal(1,0); // y
-						bomt.X_goal(2,0) = 0.0;       // target zero xdot at the goal (chi has no heading/z state)
-						bomt.X_goal(3,0) = 0.0;       // target zero ydot at the goal
+						// Velocity reference: cruise speed along the path at intermediate segment
+						// goals, zero only at the final path waypoint (see set_goal_velocity_reference)
+						set_goal_velocity_reference(shifted_traj_iterator);
 
 						if (!firstSuccess)
 						{
@@ -1369,9 +1645,11 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 
 				}	
 
+				log_plan_attempt(ii, (ii == 0) ? traj_iterator : shifted_traj_iterator, intermediate_success, trajectory_plan_success, &eig_X);
+
 				if (trajectory_plan_success)
 				{
-
+					// trajectory plan is far from waypoint at the final position of the plan
 					if ((eig_X.block(0,mpc_params.T-1,2,1) - goal.block(0,0,2,1)).norm() > 1.0)
 					{
 						message = "Plan #" + to_string(numTrajectoryPlans) + " suspicious.";
@@ -1385,12 +1663,21 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 					prev_eig_U = eig_U;
 					prev_seg_eig_X[ii] = eig_X;
 					prev_seg_eig_U[ii] = eig_U;
-					full_trajectory[ii] = eig_X;
-					// full_policy carries what actually gets published on /ugv/control_sequence.
-					// v_k (populated just above by compute_force_steering_for_lambda_k_and_g_barrier)
-					// holds the real physical [vx; delta_f] for this segment, not the raw virtual
-					// QP control eig_U -- see f_mpc_feedback_linearization.cpp for why.
-					full_policy[ii] = v_k;
+					while(pthread_mutex_trylock(&trajectory_lock))
+					{
+						usleep(1);
+					}
+					pthread_mutex_unlock(&trajectory_lock);
+					pthread_mutex_lock(&trajectory_lock);
+						full_trajectory[ii] = eig_X;
+						// full_policy carries what actually gets published on /ugv/control_sequence.
+						// v_k (populated just above by compute_force_steering_for_lambda_k_and_g_barrier)
+						// holds the real physical [vx; delta_f] for this segment, not the raw virtual
+						// QP control eig_U -- see f_mpc_feedback_linearization.cpp for why.
+						full_policy[ii] = v_k;
+					pthread_mutex_unlock(&trajectory_lock);
+					// Remember this segment's goal: the next segment's stride starts from it
+					last_success_goal_idx = (ii == 0) ? traj_iterator : shifted_traj_iterator;
 					ii++;
 					numFailures = 0;
 				}
@@ -1416,21 +1703,28 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 								eig_U.col(j) = Eigen::MatrixXf::Zero(quadrotor.m,1);
 							}
 
-							for (int jj = ii; jj < mpc_params.nu_X; jj++)
+							while(pthread_mutex_trylock(&trajectory_lock))
 							{
-								prev_seg_eig_X[jj] = eig_X;
-								prev_seg_eig_U[jj] = eig_U;
-								full_trajectory[jj] = eig_X;
-								// Explicit safe-stop zero here rather than v_k: compute_force_steering_for_
-								// lambda_k_and_g_barrier (which populates v_k) is NOT called on this give-up
-								// path, so v_k would hold stale data from whatever segment last succeeded.
-								full_policy[jj] = Eigen::MatrixXf::Zero(quadrotor.m, mpc_params.T);
-								segmentGoals(numTrajectoryPlans-1,4*jj) = goal(0,0);
-								segmentGoals(numTrajectoryPlans-1,4*jj+1) = goal(1,0);
-								segmentGoals(numTrajectoryPlans-1,4*jj+2) = goal(2,0);
-								segmentGoals(numTrajectoryPlans-1,4*jj+3) = goal(3,0);
-
+								usleep(1);
 							}
+							pthread_mutex_unlock(&trajectory_lock);
+							pthread_mutex_lock(&trajectory_lock);
+								for (int jj = ii; jj < mpc_params.nu_X; jj++)
+								{
+									prev_seg_eig_X[jj] = eig_X;
+									prev_seg_eig_U[jj] = eig_U;
+									full_trajectory[jj] = eig_X;
+									// Explicit safe-stop zero here rather than v_k: compute_force_steering_for_
+									// lambda_k_and_g_barrier (which populates v_k) is NOT called on this give-up
+									// path, so v_k would hold stale data from whatever segment last succeeded.
+									full_policy[jj] = Eigen::MatrixXf::Zero(quadrotor.m, mpc_params.T);
+									segmentGoals(numTrajectoryPlans-1,4*jj) = goal(0,0);
+									segmentGoals(numTrajectoryPlans-1,4*jj+1) = goal(1,0);
+									segmentGoals(numTrajectoryPlans-1,4*jj+2) = goal(2,0);
+									segmentGoals(numTrajectoryPlans-1,4*jj+3) = goal(3,0);
+
+								}
+							pthread_mutex_unlock(&trajectory_lock);
 							// cout << "eig_X: " << eig_X << endl;
 							// cout << "eig_U: " << eig_U << endl;
 							firstSuccess = true;
@@ -1444,26 +1738,33 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 							{
 								eig_X.col(j) = prev_seg_eig_X[ii-1].col(mpc_params.T-1);
 								// eig_U.col(j) = prev_seg_eig_U[ii-1].col(mpc_params.T-1);
-								// eig_X.col(j) = quadrotor.X0;  
+								// eig_X.col(j) = quadrotor.X0;
 								eig_U.col(j) = Eigen::MatrixXf::Zero(quadrotor.m,1);
 							}
 
 							eig_X.block(2,0,2,mpc_params.T)*= 0;
 
-							for (int jj = ii; jj < mpc_params.nu_X; jj++)
+							while(pthread_mutex_trylock(&trajectory_lock))
 							{
-								prev_seg_eig_X[jj] = eig_X;
-								prev_seg_eig_U[jj] = eig_U;
-								full_trajectory[jj] = eig_X;
-								// Explicit safe-stop zero here rather than v_k: compute_force_steering_for_
-								// lambda_k_and_g_barrier (which populates v_k) is NOT called on this give-up
-								// path, so v_k would hold stale data from whatever segment last succeeded.
-								full_policy[jj] = Eigen::MatrixXf::Zero(quadrotor.m, mpc_params.T);
-								segmentGoals(numTrajectoryPlans-1,4*jj) = goal(0,0);
-								segmentGoals(numTrajectoryPlans-1,4*jj+1) = goal(1,0);
-								segmentGoals(numTrajectoryPlans-1,4*jj+2) = goal(2,0);
-								segmentGoals(numTrajectoryPlans-1,4*jj+3) = goal(3,0);
+								usleep(1);
 							}
+							pthread_mutex_unlock(&trajectory_lock);
+							pthread_mutex_lock(&trajectory_lock);
+								for (int jj = ii; jj < mpc_params.nu_X; jj++)
+								{
+									prev_seg_eig_X[jj] = eig_X;
+									prev_seg_eig_U[jj] = eig_U;
+									full_trajectory[jj] = eig_X;
+									// Explicit safe-stop zero here rather than v_k: compute_force_steering_for_
+									// lambda_k_and_g_barrier (which populates v_k) is NOT called on this give-up
+									// path, so v_k would hold stale data from whatever segment last succeeded.
+									full_policy[jj] = Eigen::MatrixXf::Zero(quadrotor.m, mpc_params.T);
+									segmentGoals(numTrajectoryPlans-1,4*jj) = goal(0,0);
+									segmentGoals(numTrajectoryPlans-1,4*jj+1) = goal(1,0);
+									segmentGoals(numTrajectoryPlans-1,4*jj+2) = goal(2,0);
+									segmentGoals(numTrajectoryPlans-1,4*jj+3) = goal(3,0);
+								}
+							pthread_mutex_unlock(&trajectory_lock);
 
 						}
 
@@ -1510,6 +1811,18 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 				}
 
 			}
+
+			// Re-acquire trajectory_lock for the rest of this plan's bookkeeping/logging below --
+			// unlike the segment loop above, everything from here to the end of the function is
+			// fast (matrix copies and log writes, no fmpcsolve() calls), so holding the lock
+			// continuously through it doesn't meaningfully starve the comm thread's send. Matches
+			// the unlock already at the end of this function.
+			while(pthread_mutex_trylock(&trajectory_lock))
+			{
+				usleep(1);
+			}
+			pthread_mutex_unlock(&trajectory_lock);
+			pthread_mutex_lock(&trajectory_lock);
 
 			firstPlanningEpisode = true;
 			if (mpc_params.nu_sk < mpc_params.nu_X)
@@ -1569,6 +1882,17 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 				{
 					cout << "discarding plan: segment " << i << " is non-finite or out of range" << endl;
 					badTraj = 1;
+					{
+						std::string diagMsg = "BADTRAJ_DIAG plan=" + to_string(numTrajectoryPlans)
+							+ " segment=" + to_string(i) + " nu_sk=" + to_string(mpc_params.nu_sk)
+							+ " nu_X=" + to_string(mpc_params.nu_X)
+							+ " allFinite=" + to_string(xy_check.allFinite())
+							+ " maxAbs=" + to_string(xy_check.cwiseAbs().maxCoeff())
+							+ " x=(" + to_string(xy_check(0,0)) + "," + to_string(xy_check(0,mpc_params.T-1)) + ")"
+							+ " y=(" + to_string(xy_check(1,0)) + "," + to_string(xy_check(1,mpc_params.T-1)) + ")";
+						cout << diagMsg << endl;
+						log_f_mpc.writeToLog(diagMsg);
+					}
 				}
 			}
 
@@ -1699,10 +2023,9 @@ void F_MPC_UNCUT::objective_function_value(Eigen::MatrixXf* X, Eigen::MatrixXf* 
 	Eigen::MatrixXf temp;
 	temp = Eigen::MatrixXf::Zero(1,1);
 
-	goal_n(0,0) = goal(0,0); // x
-	goal_n(1,0) = goal(1,0); // y
-	goal_n(2,0) = 0.0;       // target zero xdot at the goal (chi has no heading/z state)
-	goal_n(3,0) = 0.0;       // target zero ydot at the goal
+	// Same targets as the solver (gfgphp.cpp): stage terms about X_goal_stage, terminal about X_goal
+	goal_n = bomt.X_goal;
+	Eigen::MatrixXf goal_stage_n = bomt.X_goal_stage;
 
 	for (int i = 0; i < mpc_params.T-1; i++)
 	{
@@ -1719,7 +2042,7 @@ void F_MPC_UNCUT::objective_function_value(Eigen::MatrixXf* X, Eigen::MatrixXf* 
 		tildeq[i].block(0,0,quadrotor.n,1) = mpc_params.eig_q_rk[i];
 		tildeq[i].block(quadrotor.n,0,quadrotor.m,1) = mpc_params.eig_q_lambda_k[i];
 
-		Zk[i].block(0,0,quadrotor.n,1) = (*X).col(i) - goal_n;
+		Zk[i].block(0,0,quadrotor.n,1) = (*X).col(i) - goal_stage_n;
 		Zk[i].block(quadrotor.n,0,quadrotor.m,1) = (*U).col(i);
 
 		for (int ii = 0; ii < mpc_params.h[segment_number].rows(); ii++)

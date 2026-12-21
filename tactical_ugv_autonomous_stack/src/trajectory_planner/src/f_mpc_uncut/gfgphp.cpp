@@ -51,7 +51,9 @@ void gfgphp(struct System* quadrotor, struct MPC_Params* mpc_rules, Eigen::Matri
 	for (int i = 0; i < (*mpc_rules).T-1; i++)
 	{
 
-		(*BoMT).X_mod.col(i) = (*mpc_rules).eig_R_rk[i]*( (*X).col(i) - (*BoMT).X_goal);
+		// Stage (Lagrangian) terms about the coasting target p (L'Afflitto Eq. 3.40); the terminal
+		// (Mayer) term below stays on the stride waypoint X_goal (Eq. 3.38b).
+		(*BoMT).X_mod.col(i) = (*mpc_rules).eig_R_rk[i]*( (*X).col(i) - (*BoMT).X_goal_stage);
 		(*BoMT).U_mod.col(i) = (*U).col(i);
 
 	} // for (int i = 0; i < (*mpc_rules).T-1; i++)
@@ -175,9 +177,12 @@ void dtildhat(struct System* quadrotor, struct MPC_Params* mpc_rules, Eigen::Mat
 	}
 	else
 	{
+		// The soft penalty is softplus(mu_13*z): gradient mu_13*d_tilde (rd_tilde_rp), Hessian
+		// mu_13^2*d_hat. dnudz() forms the state Hessian with rho_i_x^2, so rho_i_x must track the
+		// current mu_13 (previously reset to mu_13_initial, so the curvature never grew with mu_13).
 		for (int i = 0; i < (*quadrotor).num_soft_x; i++)
 		{
-			(*BoMT).rho_i_x(i,0) = (*mpc_rules).mu_13_initial;
+			(*BoMT).rho_i_x(i,0) = (*mpc_rules).mu_13;
 			(*BoMT).rho_i_x_vec[i] = (*BoMT).rho_i_x(i,0);
 		}
 	}
@@ -192,7 +197,7 @@ void dtildhat(struct System* quadrotor, struct MPC_Params* mpc_rules, Eigen::Mat
 		{
 
 			// Compute the exponential
-			e_i = exp((*mpc_rules).mu_13 * ((*BoMT).FxtildeX.data()[j] - (*quadrotor).eig_x_soft_bounds.data()[j%(*quadrotor).num_soft_x])); //corresponds to e_i+ in eq19 of Richards
+			e_i = exp((*mpc_rules).mu_13 * ((*BoMT).FxtildeX.data()[j] - (*quadrotor).eig_x_soft_bounds.data()[j])); //corresponds to e_i+ in eq19 of Richards. Bound of the same (row, step) as FxtildeX.data()[j]; previously data()[j%num_soft_x] used step 0's bounds (incl. the +-bc_epsilon start box) at every step
 			
 			// If the exponential is finite
 			if(!isinf(e_i))

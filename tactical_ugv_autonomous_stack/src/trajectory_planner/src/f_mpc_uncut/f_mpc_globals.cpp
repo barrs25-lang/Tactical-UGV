@@ -20,6 +20,7 @@ bool time_to_exit = 0;
 
 // LOGGER objects for logging messages, data, and runtimes.
 LOGGER log_f_mpc, log_f_mpc_data, log_f_mpc_runtime, log_f_mpc_goal_data, log_f_mpc_policy_data;
+LOGGER log_f_mpc_diag;
 
 // Constrant integers capturing the map's dimensions
 const int grid_x = 100;

@@ -51,13 +51,15 @@ executable. constraint_generation additionally needs libatlas-base-dev, libsdpa-
 libmumps-seq-dev, and liblapack-dev installed before it will build and link.
 """
 
+import datetime
 import glob
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess
-from launch.conditions import IfCondition
+from launch_ros.parameter_descriptions import ParameterValue
+from launch.conditions import IfCondition, LaunchConfigurationEquals, UnlessCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -99,22 +101,79 @@ def _find_stack_src():
 
 _STACK_SRC = _find_stack_src()
 
+# _STACK_SRC always ends in '.../tactical_ugv_autonomous_stack/src' regardless of which
+# candidate in _find_stack_src() matched, so its parent is always this package's root --
+# used below to locate scripts/path_vs_odom_plotter.py without its own separate search logic.
+_PACKAGE_ROOT = os.path.dirname(_STACK_SRC)
+
 _SHARE_DIR = get_package_share_directory('tactical_ugv_autonomous_stack')
 _OCTOMAP_PARAMS = os.path.join(_SHARE_DIR, 'config', 'octomap_params.yaml')
 _OCTOMAP_RVIZ = os.path.join(_SHARE_DIR, 'config', 'octomap.rviz')
 
 
+def _make_run_log_dir():
+    """Creates <stack_src>/Diagnostic_Logs/runs/<timestamp>/ for this launch and points the
+    Diagnostic_Logs/latest symlink at it. The legacy binaries' LOGGERs read the folder from
+    UGV_LOG_DIR (falling back to the shared Diagnostic_Logs/ when run by hand), so each launch
+    keeps its own logs instead of truncating the previous run's."""
+    run_id = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    logs_root = os.path.join(_STACK_SRC, 'Diagnostic_Logs')
+    run_dir = os.path.join(logs_root, 'runs', run_id)
+    os.makedirs(run_dir, exist_ok=True)
+
+    latest = os.path.join(logs_root, 'latest')
+    tmp_link = latest + '.tmp'
+    try:
+        if os.path.lexists(tmp_link):
+            os.remove(tmp_link)
+        os.symlink(os.path.join('runs', run_id), tmp_link)
+        os.replace(tmp_link, latest)
+    except OSError as e:  # convenience link only -- never block a launch over it
+        print(f"[bridge_nodes.launch.py] could not update {latest}: {e}")
+
+    print(f"[bridge_nodes.launch.py] Diagnostic logs for this run: {run_dir}")
+    return run_id, run_dir
+
+
 def generate_launch_description():
+    run_id, run_dir = _make_run_log_dir()
+    run_env = {'UGV_LOG_DIR': run_dir, 'UGV_RUN_ID': run_id}
+
     return LaunchDescription([
-        # Odometry that zed_odom_to_legacy_pose turns into /ugv/pose. Defaults to the Gazebo sim's
-        # ros2_control diff_drive odometry, since the sim's plain /odom topic never carries data.
-        # On the real vehicle pass odom_topic:=/zed/zed_node/odom (the ZED wrapper's odometry).
-        DeclareLaunchArgument('odom_topic', default_value='/zed/zed_node/odom'),
+        # Odometry that zed_odom_to_legacy_pose turns into /ugv/pose. Defaults to zed_slam's
+        # IMU-fused VIO odometry (/odom, start-anchored "odom" frame; zed_slam also publishes the
+        # point cloud and map -> odom / map -> zed_camera_link tf). The f1tenth wheel odometry is
+        # remapped to /vesc/odom in bringup_launch.py so it doesn't collide with this topic.
+        DeclareLaunchArgument('odom_topic', default_value='/odom'),
 
         # Sim clock for octomap_server and RViz only (the sim's clouds and tf carry /clock stamps).
         # On the real vehicle pass use_sim_time:=false.
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='true'),
+
+        # When true, bypasses the autonomous goal_generation binary and instead drives
+        # path_planner from a goal clicked directly in RViz ("2D Goal Pose" tool, already
+        # configured in config/octomap.rviz to publish PoseStamped on /goal_pose). See
+        # src/perception/rviz_goal_to_ugv_goal_node.cpp for how that gets turned into the same
+        # /ugv/goal PointStamped goal_generation_bridge would otherwise produce. path_planner
+        # simply idles until a goal is clicked, since path_planner_bridge's own receive loop
+        # already blocks waiting for the first /ugv/goal message.
+        DeclareLaunchArgument('manual_goal', default_value='false'),
+
+        # Which path planner produces /ugv/path:
+        #   husky_astar -- ROS2 port of the Husky GNC 2D A* (src/path_planner/src/husky_astar_node.cpp),
+        #                  reads /ugv/map, /ugv/pose, /ugv/goal directly.
+        #   legacy      -- the original UAV-derived 3D LPA* binary behind path_planner_bridge.
+        DeclareLaunchArgument('planner', default_value='husky_astar'),
+
+        # Where the vehicle's odom start sits inside the legacy planning grid (metres). Without an
+        # offset the start lies exactly on a grid-cell corner at the map's lower x edge, so odom
+        # noise flips the path's first waypoint 0.1m behind the car into the boundary ring and
+        # fmpc_uncut plans a reverse move. 1.1/0.1 centre the start in cell (6, 1) with ~1m of
+        # map behind it. Passed to zed_odom_to_legacy_pose, octomap_to_voxelmap and
+        # rviz_goal_to_ugv_goal -- all three must agree.
+        DeclareLaunchArgument('grid_origin_offset_x_m', default_value='1.1'),
+        DeclareLaunchArgument('grid_origin_offset_y_m', default_value='0.1'),
 
         # --- Perception: point cloud -> octree -> fixed dense VoxelMap on /ugv/map ---
         # Parameters (config/octomap_params.yaml) are the ones verified against the Gazebo sim with
@@ -146,21 +205,36 @@ def generate_launch_description():
             executable='octomap_to_voxelmap',
             name='octomap_to_voxelmap',
             output='screen',
+            parameters=[{
+                'grid_origin_offset_x_m': ParameterValue(LaunchConfiguration('grid_origin_offset_x_m'), value_type=float),
+                'grid_origin_offset_y_m': ParameterValue(LaunchConfiguration('grid_origin_offset_y_m'), value_type=float),
+            }],
         ),
         Node(
             package='tactical_ugv_autonomous_stack',
             executable='zed_odom_to_legacy_pose',
             name='zed_odom_to_legacy_pose',
             output='screen',
-            # parameters=[{'odom_topic': LaunchConfiguration('odom_topic')}],
+            parameters=[{
+                'grid_origin_offset_x_m': ParameterValue(LaunchConfiguration('grid_origin_offset_x_m'), value_type=float),
+                'grid_origin_offset_y_m': ParameterValue(LaunchConfiguration('grid_origin_offset_y_m'), value_type=float),
+                'odom_topic': LaunchConfiguration('odom_topic'),
+            }],
         ),
 
         # --- Actuation: /ugv/control_sequence -> /drive for the f1tenth stack's ackermann_mux.
         # max_speed_mps is the ONLY speed bound anywhere in this pipeline (the solver has no
-        # vx_max constraint); max_steering_angle_rad matches this vehicle's real VESC servo
-        # saturation (~0.29 rad), not the solver's own looser delta_f_max=0.5 rad bound. Tune
-        # max_speed_mps deliberately before running with the physical drivetrain live -- there is
-        # no dedicated e-stop on this vehicle, only the joystick deadman override on /teleop. ---
+        # vx_max constraint). min/max_steering_angle_rad are asymmetric on purpose -- they mirror
+        # the real, asymmetric VESC servo range given this vehicle's actual
+        # steering_angle_to_servo_gain/offset and servo_min/servo_max (vesc.yaml, f1tenth_ws):
+        # inverting that mapping gives delta_f in [-0.26337, 0.31351] rad, not a symmetric
+        # ~0.29 rad window. -0.26/0.31 sit just inside those exact bounds so this node's own clamp
+        # fires instead of vesc_driver_node's silent downstream clip (see
+        # control_sequence_to_ackermann_node.cpp). joy_teleop.yaml's drive-steering_angle
+        # scale/offset (f1tenth_ws) is set to map onto this same [-0.26, 0.31] range for the
+        # joystick path. Tune max_speed_mps deliberately before running with the physical
+        # drivetrain live -- there is no dedicated e-stop on this vehicle, only the joystick
+        # deadman override on /teleop. ---
         Node(
             package='tactical_ugv_autonomous_stack',
             executable='control_sequence_to_ackermann',
@@ -169,10 +243,21 @@ def generate_launch_description():
             parameters=[{
                 'control_sequence_topic': '/ugv/control_sequence',
                 'drive_topic': '/drive',
-                'max_speed_mps': 1.0,
-                'max_steering_angle_rad': 0.29,
+                'max_speed_mps': 0.65,
+                'min_steering_angle_rad': -0.26,
+                'max_steering_angle_rad': 0.31,
+                # fmpc_uncut re-sends the control sequence continuously (~8-10 Hz), so 0.5s only
+                # trips when the planner has died -- the car then safe-stops instead of coasting on
+                # its last command.
                 'command_stale_timeout_sec': 0.5,
                 'publish_rate_hz': 20.0,
+                # Horizon step of segment 0 to command (0 = x_1, only one 0.1s accel step from the
+                # measured speed; 2-3 commands the speed the MPC plan actually ramps up to).
+                'command_step_index': 0,
+                # Play the plan over time from command_step_index: one step per plan_dt (the MPC's
+                # delta_t) across plan_horizon_steps (T) per segment, instead of holding a single step.
+                'plan_dt': 0.1,
+                'plan_horizon_steps': 10,
             }],
         ),
 
@@ -182,12 +267,44 @@ def generate_launch_description():
             executable='goal_generation_bridge',
             name='goal_generation_bridge',
             output='screen',
+            condition=UnlessCondition(LaunchConfiguration('manual_goal')),
+        ),
+        # Manual-goal alternative to goal_generation/goal_generation_bridge above -- see the
+        # `manual_goal` launch argument's comment near the top of this file.
+        Node(
+            package='tactical_ugv_autonomous_stack',
+            executable='rviz_goal_to_ugv_goal',
+            name='rviz_goal_to_ugv_goal',
+            output='screen',
+            parameters=[{
+                'grid_origin_offset_x_m': ParameterValue(LaunchConfiguration('grid_origin_offset_x_m'), value_type=float),
+                'grid_origin_offset_y_m': ParameterValue(LaunchConfiguration('grid_origin_offset_y_m'), value_type=float),
+            }],
+            condition=IfCondition(LaunchConfiguration('manual_goal')),
         ),
         Node(
             package='tactical_ugv_autonomous_stack',
             executable='path_planner_bridge',
             name='path_planner_bridge',
             output='screen',
+            condition=LaunchConfigurationEquals('planner', 'legacy'),
+        ),
+        Node(
+            package='tactical_ugv_autonomous_stack',
+            executable='husky_astar',
+            name='husky_astar',
+            output='screen',
+            # fmpc_uncut walks /ugv/path toward higher indices, so it must be start -> goal.
+            # kappa_b > 0 enables the obstacle-clearance cost (0 = plain A*, must stay < 1).
+            # wall_dist is the preferred clearance in map cells (0.2 m each, values < 3 have no
+            # effect). With wall_dist=3 the cheapest cells sit right next to walls, so it is
+            # raised to 6 (~1.2 m): the cheap band is then ~4-8 cells from obstacles.
+            parameters=[{
+                'path_order': 'start_first',
+                'kappa_b': 0.7,
+                'wall_dist': 2.0,
+            }],
+            condition=LaunchConfigurationEquals('planner', 'husky_astar'),
         ),
         Node(
             package='tactical_ugv_autonomous_stack',
@@ -200,6 +317,14 @@ def generate_launch_description():
             executable='constraint_generation_bridge',
             name='constraint_generation_bridge',
             output='screen',
+            # constraint_generation (below) has an occasional, not-yet-root-caused crash shortly
+            # after startup (timing-sensitive -- disappears when traced under gdb, so the timing
+            # of a live fix isn't available). When it dies, this bridge's write to the now-closed
+            # socket raises SIGPIPE and kills it too. Respawn both rather than require a full
+            # stack relaunch; the delay gives the respawned pair's sockets room to reconnect
+            # cleanly instead of racing each other again immediately.
+            respawn=True,
+            respawn_delay=2.0,
         ),
 
         # --- Legacy planner binaries, each run with cwd set to its own build/ directory so
@@ -209,23 +334,58 @@ def generate_launch_description():
             cwd=_STACK_SRC + '/goal_generation/build',
             name='goal_generation',
             output='screen',
+            additional_env=run_env,
+            condition=UnlessCondition(LaunchConfiguration('manual_goal')),
         ),
         ExecuteProcess(
             cmd=[_STACK_SRC + '/path_planner/build/path_planner'],
             cwd=_STACK_SRC + '/path_planner/build',
             name='path_planner',
             output='screen',
+            additional_env=run_env,
+            condition=LaunchConfigurationEquals('planner', 'legacy'),
         ),
         ExecuteProcess(
             cmd=[_STACK_SRC + '/trajectory_planner/build/fmpc_uncut'],
             cwd=_STACK_SRC + '/trajectory_planner/build',
             name='fmpc_uncut',
             output='screen',
+            additional_env=run_env,
         ),
         ExecuteProcess(
             cmd=[_STACK_SRC + '/constraint_generation/build/constraint_generation'],
             cwd=_STACK_SRC + '/constraint_generation/build',
             name='constraint_generation',
             output='screen',
+            additional_env=run_env,
+            # See the matching respawn note on constraint_generation_bridge above.
+            respawn=True,
+            respawn_delay=2.0,
+        ),
+
+        # --- Records /ugv/pose vs /ugv/path for the lifetime of this launch and saves a
+        # timestamped actual-vs-planned PNG to path_plots/ on Ctrl+C (see
+        # scripts/path_vs_odom_plotter.py -- it relies on ros2 launch delivering SIGINT to this
+        # process the same as every other managed node here, so no separate exit-detection is
+        # needed). Plain `python3 <script>` rather than a registered ROS executable, matching
+        # how the legacy planner binaries above are run directly from source/build rather than
+        # through colcon's install step. ---
+        ExecuteProcess(
+            cmd=['python3', _PACKAGE_ROOT + '/scripts/path_vs_odom_plotter.py'],
+            name='path_vs_odom_plotter',
+            output='screen',
+            # PYTHONNOUSERSITE: ~/.local NumPy 2.x (needed by pyzed) breaks the apt matplotlib.
+            additional_env={**run_env, 'PYTHONNOUSERSITE': '1'},
+        ),
+
+        # --- Records every MPC plan on /ugv/trajectory (all segments) and saves a timestamped
+        # spatial plot, coloured by time, to mpc_plots/ on Ctrl+C (see scripts/mpc_plotter.py).
+        # Same run/exit contract as path_vs_odom_plotter above. ---
+        ExecuteProcess(
+            cmd=['python3', _PACKAGE_ROOT + '/scripts/mpc_plotter.py'],
+            name='mpc_plotter',
+            output='screen',
+            # PYTHONNOUSERSITE: ~/.local NumPy 2.x (needed by pyzed) breaks the apt matplotlib.
+            additional_env={**run_env, 'PYTHONNOUSERSITE': '1'},
         ),
     ])

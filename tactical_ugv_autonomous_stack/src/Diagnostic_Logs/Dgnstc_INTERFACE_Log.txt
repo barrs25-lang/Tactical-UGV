@@ -1,1 +1,1 @@
-TIME: 1.198 - SYSTEM: <INTERFACE-THREAD> Starting interface thread.
+TIME: 0.0882 - SYSTEM: <INTERFACE-THREAD> Starting interface thread.

@@ -18,3 +18,11 @@ tactical_ugv_autonomous_stack/src/goal_generation/build/goal_generation
 tactical_ugv_autonomous_stack/src/path_planner/build/path_planner
 tactical_ugv_autonomous_stack/src/trajectory_planner/build/fmpc_uncut
 tactical_ugv_autonomous_stack/src/constraint_generation/build/constraint_generation
+
+# Per-run diagnostic logs written by each `ros2 launch` (see bridge_nodes.launch.py).
+tactical_ugv_autonomous_stack/src/Diagnostic_Logs/runs/
+tactical_ugv_autonomous_stack/src/Diagnostic_Logs/latest
+
+# Plots saved on exit by scripts/path_vs_odom_plotter.py and scripts/mpc_plotter.py.
+tactical_ugv_autonomous_stack/path_plots/
+tactical_ugv_autonomous_stack/mpc_plots/

@@ -288,7 +288,7 @@ void F_MPC_UNCUT::communication_thread()
 
 				counter = 0;
 
-				bytes_read_map = client.sockets[0]->process_receiving(map,sizeof(map),0);
+				bytes_read_map = client.sockets[0]->process_receiving(map,sizeof(map),1);
 				// cout << "bytes_read_map: " << bytes_read_map << endl;
 				// cout << "map[0]: " << +map[0] << endl;
 				// if (bytes_read_map == sizeof(map))
@@ -416,21 +416,14 @@ void F_MPC_UNCUT::communication_thread()
 						prev_in_path_size = path_recv.size()/3;
 
 						pathPass = true;
-						if (plannedPath.rows() > 0)
+						// localPath is owned by the planner thread, which copies plannedPath into it
+						// under path_lock at the start of each planning episode (and falls back to the
+						// current pose when the path is empty). Writing it here as well resized it
+						// underneath the planner's segment loop, which indexes localPath without the
+						// lock -- a use-after-free whenever the A* path changed length mid-plan.
+						if (plannedPath.rows() == 0 && !firstPassComplete)
 						{
-							localPath = Eigen::MatrixXf::Zero(plannedPath.rows(),3);
-							localPath = plannedPath;
-						}
-						else
-						{
-							if (!firstPassComplete)
-							{
-								localPath = Eigen::MatrixXf::Zero(1,3);
-								localPath(0,0) = boost::lexical_cast<float>(pose_recv[0]); 
-								localPath(0,1) = boost::lexical_cast<float>(pose_recv[1]); 
-								localPath(0,2) = boost::lexical_cast<float>(pose_recv[2]); 
-								pathPass = false;
-							}
+							pathPass = false;
 						}
 
 					}
@@ -698,6 +691,14 @@ void F_MPC_UNCUT::communication_thread()
 
 		// }
 
+		// Non-blocking recv() on every channel above means this loop no longer blocks waiting
+		// for data, so without a yield here it busy-spins at ~100% of a core checking timers
+		// that haven't elapsed yet -- starving everything else on the box (confirmed via load
+		// average/top) of CPU, including octomap_server, whose TF message-filter queue then
+		// overflows waiting to be scheduled. 1ms is far below every channel's own interval
+		// (fastest is pose at ~32ms), so this doesn't reintroduce the stalls the non-blocking
+		// change fixed -- it only stops spinning when there's nothing to do.
+		usleep(1000);
 
 	}
 

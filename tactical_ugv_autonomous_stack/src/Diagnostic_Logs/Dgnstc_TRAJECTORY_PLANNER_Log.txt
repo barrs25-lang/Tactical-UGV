@@ -1,4 +1,2 @@
-TIME: TIME: 0.02615 - SYSTEM: <TRAJ-PLANNER-FMPC> Starting trajectory planner thread.
-TIME: TIME: 0.02615 - SYSTEM: <TRAJ-PLANNER-FMPC> Starting trajectory planner thread.
-0.02624 - SYSTEM: <TRAJ-PLANNER-FMPC> Starting communication thread.
-TIME: 35.41 - SYSTEM: <TRAJ-PLANNER-FMPC> Entering trajectory planning loop.
+TIME: 0.08373 - SYSTEM: <TRAJ-PLANNER-FMPC> Starting trajectory planner thread.
+TIME: 0.1082 - SYSTEM: <TRAJ-PLANNER-FMPC> Starting communication thread.

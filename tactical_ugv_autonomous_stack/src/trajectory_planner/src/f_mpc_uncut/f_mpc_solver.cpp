@@ -83,25 +83,44 @@ void F_MPC_UNCUT::update_weighting_matrices(int segment_number, bool success)
 
 	} // if (localPath.rows() > 0 && traj_iterator < localPath.rows())
 
-	// Compute the weighting
-	recast_weight = (1 + mpc_params.mu_10*(1 - fsat( &fsat_arg ) ) );
+	// Obstacle-coasting stage cost, L'Afflitto Eq. 3.40 (code mu_10 = paper mu_13, mu_11 = mu_14):
+	//   r_tilde = mu13*(r - r_hat) + (1 - mu13)*f*(r - r_obs),  f = f_sat(mu14*(r_hat_k - r_obs))
+	//           = c*(r - p),  c = mu13 + (1 - mu13)*f,  p = (mu13*r_hat + (1 - mu13)*f*r_obs)/c
+	// with r_hat the stride waypoint (terminal target X_goal). So the stage cost r_tilde' R r_tilde is a
+	// quadratic about the stage target p with the position weight scaled by c^2. mu13 = 1 gives the
+	// paper's "reckless" behaviour (p = r_hat, c = 1); mu13 < 1 pulls the plan toward the nearest
+	// obstacle for shelter. (Replaces the old recast_weight/priority_weight, whose obstacle term was
+	// multiplied by 0.)
+	const float f_obs = fsat( &fsat_arg );
+	const float mu13 = mpc_params.mu_10;
+	coast_c = mu13 + (1.0f - mu13)*f_obs;
+	recast_weight = coast_c*coast_c;
+	bomt.X_goal_stage = bomt.X_goal;
+	if (coast_c > 1.0e-6f)
+	{
+		bomt.X_goal_stage(0,0) = (mu13*bomt.X_goal(0,0) + (1.0f - mu13)*f_obs*r_obs(0,0))/coast_c;
+		bomt.X_goal_stage(1,0) = (mu13*bomt.X_goal(1,0) + (1.0f - mu13)*f_obs*r_obs(1,0))/coast_c;
+	}
 
 	cout << "pos: " << temp << endl;
 	cout << "r_obs: " << r_obs << endl;
 
-	// If the planned path exists
-	if (localPath.rows() > 0 && traj_iterator > 0 && traj_iterator < localPath.rows())
+	// Terminal (Mayer) weight starts undiscounted every update; update_and_discount_weighting_matrices
+	// applies the segment discount to it afterwards.
+	// The stage and control weights below are scaled by 1/g_barrier (g_barrier starts at
+	// Fx_max^2*delta_f_max^2 = 2500), so the terminal weight gets the same factor: otherwise R_rf
+	// (40000) sat ~7 orders of magnitude above the stage blocks (~0.3) and the float32 block Cholesky
+	// in dnudz() could not solve the Newton system accurately (dynamics residual grew, no convergence).
+	// It also keeps the designed R_r : R_rf ratio from MPC_params.txt.
+	mpc_params.eig_R_rf = mpc_params.eig_R_rf_tilde;
+	if (success || segment_number == 0)
 	{
-
-		priority_weight.block(0,0,2,1) = mpc_params.mu_10 * localPath.row(traj_iterator).transpose().block(0,0,2,1) + (1 - mpc_params.mu_10)*fsat( &fsat_arg ) * r_obs.block(0,0,2,1);
-
+		mpc_params.eig_R_rf = (1/g_barrier(mpc_params.T-1,0))*mpc_params.eig_R_rf_tilde;
 	}
-	else
-	{
 
-		priority_weight.block(0,0,2,1) = mpc_params.mu_10 * temp.block(0,0,2,1) + (1 - mpc_params.mu_10)*fsat( &fsat_arg ) * r_obs.block(0,0,2,1);
-
-	} // if (localPath.rows() > 0 && traj_iterator > 0)
+	// Stage position weight scaled by c^2 (velocity block unchanged)
+	Eigen::MatrixXf R_r_coast = mpc_params.eig_R_r_tilde;
+	R_r_coast.block(0,0,2,2) *= recast_weight;
 
 	// Reset the matrix weighting the control input (it does not have a time dependence unlike the others)
 	mpc_params.eig_R_lambda = mpc_params.eig_R_lambda_tilde; // have to reset this matrix due to the discounting
@@ -127,9 +146,9 @@ void F_MPC_UNCUT::update_weighting_matrices(int segment_number, bool success)
 		if (success || segment_number == 0)
 		{
 
-			mpc_params.eig_R_rk[i] = recast_weight*(1/g_barrier(i,0))*mpc_params.eig_R_r_tilde;
-			mpc_params.eig_R_r_lambda_k[i] = recast_weight*(1/g_barrier(i,0))*mpc_params.eig_R_r_lambda_tilde;
-			mpc_params.eig_q_rk[i] = recast_weight*mpc_params.eig_q_r_tilde;
+			mpc_params.eig_R_rk[i] = (1/g_barrier(i,0))*R_r_coast;
+			mpc_params.eig_R_r_lambda_k[i] = coast_c*(1/g_barrier(i,0))*mpc_params.eig_R_r_lambda_tilde;
+			mpc_params.eig_q_rk[i] = coast_c*mpc_params.eig_q_r_tilde;
 			mpc_params.eig_q_lambda_k[i] = mpc_params.eig_q_lambda_tilde - 0 * mpc_params.eig_R_r_lambda_tilde.transpose() * priority_weight;
 			mpc_params.eig_R_lambda = (1/g_barrier(i,0))*mpc_params.eig_R_lambda_init;
 			mpc_params.eig_q[i] = mpc_params.eig_q_rk[i];
@@ -152,7 +171,7 @@ void F_MPC_UNCUT::update_weighting_matrices(int segment_number, bool success)
 					cout << message << endl;
 					log_f_mpc.writeToLog(message);
 
-					mpc_params.eig_R_rk[i] = mpc_params.eig_R_r_tilde;
+					mpc_params.eig_R_rk[i] = R_r_coast;
 					mpc_params.eig_R_r_lambda_k[i] = mpc_params.eig_R_r_lambda_tilde;
 					mpc_params.eig_q[i] = mpc_params.eig_q_r_tilde;
 
@@ -165,7 +184,7 @@ void F_MPC_UNCUT::update_weighting_matrices(int segment_number, bool success)
 		}
 		else
 		{
-			mpc_params.eig_R_rk[i] = mpc_params.eig_R_r_tilde;
+			mpc_params.eig_R_rk[i] = R_r_coast;
 			mpc_params.eig_R_r_lambda_k[i] = mpc_params.eig_R_r_lambda_tilde;
 			mpc_params.eig_q_rk[i] = Eigen::MatrixXf::Zero(quadrotor.n,1);
 			mpc_params.eig_q_lambda_k[i] = 0*mpc_params.eig_q_lambda_tilde - 0 * mpc_params.eig_R_r_lambda_tilde.transpose() * priority_weight;
@@ -206,6 +225,9 @@ void F_MPC_UNCUT::update_and_discount_weighting_matrices(int segment_number, boo
 
 	} // for (int i = 0; i < mpc_params.T; i++)
 
+	// Paper Eq. 3.37 discounts the whole segment cost, Mayer term included
+	mpc_params.eig_R_rf = mpc_params.eig_R_rf*mpc_params.beta_pl; // just reset (and g_barrier-scaled) by update_weighting_matrices above
+
 	cout << "<FMPC> update_and_discount_weighting_matrices complete" << endl;
 	
 } // void F_MPC_UNCUT::update_and_discount_weighting_matrices(int segment_number)
@@ -243,9 +265,19 @@ void F_MPC_UNCUT::compute_box_constraints(int segment_number, int goalStride)
 	Eigen::MatrixXf temp_fx = Eigen::MatrixXf::Zero(4,1);			// Store di in the ith row
 
 	// If the goal stride does not exceed the length of the path
-	if (goalStride < localPath.rows() && goalStride-1 >= 0)
+	// Corridor along the segment: from the segment's start waypoint (the previous segment's stride
+	// waypoint, seg_start_goal_idx) to this segment's stride waypoint. Previously goalStride-1 ->
+	// goalStride, two adjacent 0.2 m grid points whose direction follows the A* staircase.
+	if (goalStride < localPath.rows() && seg_start_goal_idx >= 0 && seg_start_goal_idx < goalStride)
 	{
-		
+
+		// Set rk1 and rk2 (segment start waypoint and stride waypoint for this segment)
+		rk1 = localPath.row(seg_start_goal_idx).transpose();
+		rk2 = localPath.row(goalStride).transpose();
+	}
+	else if (goalStride < localPath.rows() && goalStride-1 >= 0)
+	{
+
 		// Set rk1 and rk2 (previous waypoint and current waypoint for this segment)
 		rk1 = localPath.row(goalStride-1).transpose();
 		rk2 = localPath.row(goalStride).transpose();
@@ -277,8 +309,10 @@ void F_MPC_UNCUT::compute_box_constraints(int segment_number, int goalStride)
 	} // if ( (rk1-rk2).norm() > 0.1 )
 
 	// Set the coefficients of the normal vector
-	n(0) = sin(dir);
-	n(1) = cos(dir);
+	// dir = atan2(dy, dx) is measured from +x, so the along-segment unit vector is (cos, sin); the
+	// previous (sin, cos) mirrored the corridor about the 45-degree line.
+	n(0) = cos(dir);
+	n(1) = sin(dir);
 	n(2) = 0;
 
 	// Set the coefficients of the perpendicular vector
@@ -348,6 +382,15 @@ void F_MPC_UNCUT::fmpc_hard_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 	delete[] bomt.FxX_array;
 	delete[] bomt.dx_array;
 
+	// Hard per-axis speed bound |xdot|,|ydot| <= v_cap on the (otherwise big-M) velocity rows of the
+	// boundary conditions. mu_19 is the cruise-speed cap; for segment 0 the bound is relaxed to stay
+	// above the measured speed (+ one 0.5 m/s margin) so a velocity spike can't make the QP infeasible.
+	float v_cap = mpc_params.mu_19;
+	if (segment_number == 0)
+	{
+		v_cap = max(v_cap, max(fabs(quadrotor.X0(2)), fabs(quadrotor.X0(3))) + 0.5f);
+	}
+
 	// If the current segment is the first
 	if (segment_number == 0)
 	{
@@ -407,6 +450,13 @@ void F_MPC_UNCUT::fmpc_hard_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 				quadrotor.eig_x_hard_boundary_conditions(i+quadrotor.n,j) = 1000; // Aka big-M constraint
 
 			} // for (unsigned short int i = 0; i < quadrotor.n; i++)
+
+			// Hard speed bound on the xdot/ydot rows (see v_cap above)
+			for (unsigned short int i = 2; i < 4; i++)
+			{
+				quadrotor.eig_x_hard_boundary_conditions(i,j) = v_cap;
+				quadrotor.eig_x_hard_boundary_conditions(i+quadrotor.n,j) = v_cap;
+			}
 
 			quadrotor.eig_x_hard_bounds.block(num_obstacle_constraints,j,2*quadrotor.n,1) = quadrotor.eig_x_hard_boundary_conditions.col(j);
 		}
@@ -476,6 +526,13 @@ void F_MPC_UNCUT::fmpc_hard_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 
 			} // for (int i = 0; i < quadrotor.n; i++)
 
+			// Hard speed bound on the xdot/ydot rows (see v_cap above)
+			for (unsigned short int i = 2; i < 4; i++)
+			{
+				quadrotor.eig_x_hard_boundary_conditions(i,j) = v_cap;
+				quadrotor.eig_x_hard_boundary_conditions(i+quadrotor.n,j) = v_cap;
+			}
+
 			// Set the boundary conditions
 			quadrotor.eig_x_hard_bounds.block(4,j,2*quadrotor.n,1) = quadrotor.eig_x_hard_boundary_conditions.col(j);
 
@@ -539,6 +596,13 @@ void F_MPC_UNCUT::fmpc_hard_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 
 			} // for (unsigned short int i = 0; i < quadrotor.n; i++)
 
+			// Hard speed bound on the xdot/ydot rows (see v_cap above)
+			for (unsigned short int i = 2; i < 4; i++)
+			{
+				quadrotor.eig_x_hard_boundary_conditions(i,j) = v_cap;
+				quadrotor.eig_x_hard_boundary_conditions(i+quadrotor.n,j) = v_cap;
+			}
+
 			quadrotor.eig_x_hard_bounds.block(4,j,2*quadrotor.n,1) = quadrotor.eig_x_hard_boundary_conditions.col(j);
 
 		} // for (unsigned short int j = 0; j < mpc_params.T; j++)
@@ -570,6 +634,11 @@ void F_MPC_UNCUT::fmpc_hard_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 // OUTPUTS: none
 void F_MPC_UNCUT::fmpc_soft_constraints(Eigen::MatrixXf* eig_X, int segment_number, int goalStride)
 {
+
+	// Centre of the step-0 position soft box (+-bc_epsilon): the position the dynamics actually predict for step 0,
+	// A*X_start (B*u_0 only adds dt^2/2*lambda). Previously the box was centred on the warm start eig_X(:,0), i.e. the
+	// start position itself, which step 0 (one dt later) leaves as soon as the vehicle moves (0.1 m at 1 m/s).
+	const Eigen::MatrixXf bc_center = quadrotor.eig_A * bomt.X_start;
 
 	// Delete old storage containers
 	delete[] bomt.FxtildeX_array;
@@ -652,8 +721,8 @@ void F_MPC_UNCUT::fmpc_soft_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 				if (j == 0 && i < 2)
 				{
 
-					quadrotor.eig_x_soft_boundary_conditions(i,j) = (*eig_X)(i,0) + mpc_params.bc_epsilon*mpc_params.collisionAvoidanceSoftConstraintOffset;
-					quadrotor.eig_x_soft_boundary_conditions(i+quadrotor.n,j) = - (*eig_X)(i,0) + mpc_params.bc_epsilon*mpc_params.collisionAvoidanceSoftConstraintOffset;
+					quadrotor.eig_x_soft_boundary_conditions(i,j) = bc_center(i,0) + mpc_params.bc_epsilon*mpc_params.collisionAvoidanceSoftConstraintOffset;
+					quadrotor.eig_x_soft_boundary_conditions(i+quadrotor.n,j) = - bc_center(i,0) + mpc_params.bc_epsilon*mpc_params.collisionAvoidanceSoftConstraintOffset;
 
 				} // if (j == 0 && i < 2)
 				else
@@ -708,8 +777,8 @@ void F_MPC_UNCUT::fmpc_soft_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 
 				if (j == 0)
 				{
-					quadrotor.eig_x_soft_boundary_conditions(i,j) = (*eig_X)(i,0) + mpc_params.bc_epsilon*0.95;
-					quadrotor.eig_x_soft_boundary_conditions(i+quadrotor.n,j) = - (*eig_X)(i,0) + mpc_params.bc_epsilon*0.95;
+					quadrotor.eig_x_soft_boundary_conditions(i,j) = bc_center(i,0) + mpc_params.bc_epsilon*0.95;
+					quadrotor.eig_x_soft_boundary_conditions(i+quadrotor.n,j) = - bc_center(i,0) + mpc_params.bc_epsilon*0.95;
 				}
 				else
 				{
@@ -769,14 +838,16 @@ void F_MPC_UNCUT::fmpc_soft_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 			{
 				if (j == 0)
 				{
-					quadrotor.eig_x_soft_boundary_conditions(i,j) = (*eig_X)(i,0) + mpc_params.bc_epsilon*0.95;
-					quadrotor.eig_x_soft_boundary_conditions(i+quadrotor.n,j) = - (*eig_X)(i,0) + mpc_params.bc_epsilon*0.95;
+					quadrotor.eig_x_soft_boundary_conditions(i,j) = bc_center(i,0) + mpc_params.bc_epsilon*0.95;
+					quadrotor.eig_x_soft_boundary_conditions(i+quadrotor.n,j) = - bc_center(i,0) + mpc_params.bc_epsilon*0.95;
 				}
 				else if (j == mpc_params.T-1 && i < 2)
 				{
 
-					quadrotor.eig_x_soft_boundary_conditions(i,j) = localPath(goalStride-1,i) + mpc_params.bc_epsilon*0.95; // Aka big-M constraint
-					quadrotor.eig_x_soft_boundary_conditions(i+quadrotor.n,j) = -localPath(goalStride-1,i) + mpc_params.bc_epsilon*0.95; // Aka big-M constraint
+					// End-of-path box at the final waypoint itself (goalStride, the same point the terminal cost targets);
+				// it used goalStride-1, the waypoint before it, so the box and the terminal cost pulled to different points.
+				quadrotor.eig_x_soft_boundary_conditions(i,j) = localPath(min(goalStride, (int)localPath.rows()-1),i) + mpc_params.bc_epsilon*0.95;
+					quadrotor.eig_x_soft_boundary_conditions(i+quadrotor.n,j) = -localPath(min(goalStride, (int)localPath.rows()-1),i) + mpc_params.bc_epsilon*0.95;
 
 				} // if (j == mpc_params.T-1 && i < 2)
 				else
@@ -833,6 +904,11 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 	float s;
 	float res, newres;
 
+	// Convergence diagnostics for the DIAG log (log_plan_attempt): squared residual norm of the last
+	// iteration (compared against tol_sq) and the number of iterations actually run
+	last_solve_res = NAN;
+	last_solve_iters = 0;
+
 	//initialize / reset some variables
 	mpc_params.mu_12 = mpc_params.mu_12_initial;
 	mpc_params.mu_13 = mpc_params.mu_13_initial;
@@ -871,6 +947,8 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 		dtildhat(&quadrotor, &mpc_params, X, U, &bomt);
 		rd_tilde_rp(&quadrotor, &mpc_params, X, U, &bomt);
 		res = resdresp(bomt);
+		last_solve_res = res;
+		last_solve_iters = i + 1;
 
 		// Indicate that the first run has begun
 		bomt.initial_run = false;
@@ -930,6 +1008,19 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 		bool cont = true;
 		int fx_count = 0;
 
+		// Diagnostic: remembers the most recently observed hard-constraint violation (state or
+		// control) across passes of the feasibility search below, so that if the search times
+		// out (duration > delta_t), we can report exactly which bound was still broken and by
+		// how much at the last attempted step length, instead of just "timed out".
+		int last_violation_is_control = -1; // -1 = none observed yet, 0 = state, 1 = control
+		int last_violation_row = -1, last_violation_col = -1;
+		float last_violation_actual = 0.0f, last_violation_bound = 0.0f;
+
+		// The first pass checks the full Newton step s = 1; later passes backtrack. Previously the
+		// backtracking ran before the first check, so s = 1 was never tried (max step = beta = 0.3)
+		// and the residual only fell by ~(1 - 0.3)^2 per iteration instead of converging quadratically.
+		bool first_trial = true;
+
 		//this loop establishes a trajectory proposal from the start to the goal.
 		while (cont)
 		{
@@ -941,12 +1032,23 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 
 				// If the trajectory proposal after the time above is still infeasible (violates any constraints or boundary conditions)
 				// then revert to the ray trajectory or the previous feasible trajectory.
+				{
+					std::string diagMsg = "FMPC_SOLVE_DIAG reason=duration_timeout segment=" + to_string(segment_number)
+						+ " newton_iter=" + to_string(i) + " s=" + to_string(s)
+						+ " duration=" + to_string(duration) + " delta_t=" + to_string(mpc_params.delta_t)
+						+ " last_violation=" + (last_violation_is_control < 0 ? "none" : (last_violation_is_control ? "control" : "state"))
+						+ " row=" + to_string(last_violation_row) + " col=" + to_string(last_violation_col)
+						+ " actual=" + to_string(last_violation_actual) + " bound=" + to_string(last_violation_bound);
+					cout << diagMsg << endl;
+					log_f_mpc.writeToLog(diagMsg);
+				}
 				cout << "returning from duration" << endl;
 				return false;
 
 			}
 
-			// Switch between different line search techniques
+			// Switch between different line search techniques (backtrack only after the first trial)
+			if (!first_trial)
 			switch(mpc_params.line_search_style)
 			{
 				case 0: 
@@ -959,6 +1061,8 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 					s = dichotomous_line_search(this,X,U,&(bomt.dz_x),&(bomt.dz_u),lsp.dichoto_a1,lsp.dichoto_b1,lsp.dichoto_l,lsp.dichoto_epsilon, segment_number,s);
 					break;
 			}
+
+			first_trial = false;
 
 			// Move z along the direction of dz by magnitude specified by s and store this temporary answer to zdz (p271)
 			bomt.xdz_x = (*X) + s * bomt.dz_x;
@@ -1006,6 +1110,11 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 	
 							// 	fx_count++;
 							// }
+							last_violation_is_control = 0;
+							last_violation_row = i;
+							last_violation_col = j;
+							last_violation_actual = bomt.FxX(i,j);
+							last_violation_bound = quadrotor.eig_x_hard_bounds(i,j);
 							cont = true;
 							break;
 
@@ -1044,6 +1153,11 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 						// }
 
 						// fx_count++;
+						last_violation_is_control = 1;
+						last_violation_row = i;
+						last_violation_col = j;
+						last_violation_actual = bomt.FuU(i,j);
+						last_violation_bound = quadrotor.eig_u_hard_bounds[i];
 						cont = true;
 
 					} // if(bomt.FuU(i,j) > quadrotor.eig_u_hard_bounds[i])
@@ -1119,6 +1233,14 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 
 			if (isnan(newres) || isinf(newres))
 			{
+				{
+					std::string diagMsg = "FMPC_SOLVE_DIAG reason=residual_inf segment=" + to_string(segment_number)
+						+ " newton_iter=" + to_string(i) + " backtrack_j=" + to_string(j) + " s=" + to_string(s)
+						+ " res_p=" + to_string(bomt.res_p) + " res_dx=" + to_string(bomt.res_dx)
+						+ " res_du=" + to_string(bomt.res_du);
+					cout << diagMsg << endl;
+					log_f_mpc.writeToLog(diagMsg);
+				}
 				cout << "residual is inf" << endl;
 				cout << "BoMT.res_p: " << bomt.res_p << " BoMT.res_dx: " << bomt.res_dx << " BoMT.res_du: " << bomt.res_du << endl;
 				bomt.res_p = 0.0;

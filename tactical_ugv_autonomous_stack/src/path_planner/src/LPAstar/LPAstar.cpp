@@ -3176,11 +3176,27 @@ void Planner::gnc_connection_thread()
 						pthread_mutex_unlock(&start_lock);
 						pthread_mutex_lock(&start_lock);
 
-							xstart = abs((round(boost::lexical_cast<float>(pose_recv[1])/MAP_RESOLUTION) * MAP_RESOLUTION) / MAP_RESOLUTION);
-							ystart = abs((round(boost::lexical_cast<float>(pose_recv[0])/MAP_RESOLUTION) * MAP_RESOLUTION) / MAP_RESOLUTION);
-							zstart = abs((round(boost::lexical_cast<float>(pose_recv[2])/MAP_RESOLUTION) * MAP_RESOLUTION) / MAP_RESOLUTION);
+							xstart = round(max(MAP_RESOLUTION, boost::lexical_cast<float>(pose_recv[1])) / MAP_RESOLUTION); // Was absolute val --> changed to max
+							ystart = round(max(MAP_RESOLUTION, boost::lexical_cast<float>(pose_recv[0])) / MAP_RESOLUTION); // Was absolute val --> changed to max
+							zstart = round(max(MAP_RESOLUTION, boost::lexical_cast<float>(pose_recv[2])) / MAP_RESOLUTION); // Was absolute val --> changed to max
 							headingstart = -boost::lexical_cast<float>(pose_recv[14]);
-
+							
+							// Only log on a state change (entering/leaving the clamped condition),
+							// not on every pose update (~pose_freq Hz) while it persists -- this
+							// check previously printed continuously for as long as the pose stayed
+							// clamped, flooding the console.
+							static bool was_outside_boundary = false;
+							const bool is_outside_boundary = (xstart == 1 || ystart == 1 || zstart == 1); // MAP_RESOLUTION/MAP_RESOLUTION = 1
+							if (is_outside_boundary && !was_outside_boundary)
+							{
+								std::cout << "WARNING: Initial pose may be outside of boundary!" << std::endl;
+							}
+							else if (!is_outside_boundary && was_outside_boundary)
+							{
+								std::cout << "Initial pose back within boundary." << std::endl;
+							}
+							was_outside_boundary = is_outside_boundary;
+							
 							pose[0] = boost::lexical_cast<float>(pose_recv[0]);
 							pose[1] = boost::lexical_cast<float>(pose_recv[1]);
 							pose[2] = boost::lexical_cast<float>(pose_recv[2]);
@@ -3259,7 +3275,7 @@ void Planner::gnc_connection_thread()
 
 				// cout << "timeElapsed_map: " << timeElapsed_map.count() << endl;
 
-				bytes_read_map = client.sockets[0]->process_receiving(map,300000*sizeof(char),0);
+				bytes_read_map = client.sockets[0]->process_receiving(map,300000*sizeof(char),1);
 				// cout << "bytes_read_map: " << bytes_read_map << endl;
 
 				// cout << "map[0]: " << +map[0] << endl;
@@ -3411,32 +3427,18 @@ void Planner::gnc_connection_thread()
 						goal_vec[1] = boost::lexical_cast<float>(goal_recv[0]);
 						goal_vec[2] = boost::lexical_cast<float>(goal_recv[2]);
 
+						// counter > 0 above already confirms a real goal was parsed, so this used
+						// to additionally reject the goal whenever any single axis equaled 0 --
+						// which, for this ground vehicle, is every goal: zgoal is always 0, and a
+						// clicked x or y can legitimately land on 0 too. That silently discarded
+						// every real goal and fell back to xgoalprev/ygoalprev/zgoalprev, which
+						// start at (0,0,0) and so never moved off it on the very first goal --
+						// LPA* then never saw mazegoal change and never ran. A parsed goal is
+						// always valid, including ones that lie on an axis.
 						goalPass = true;
-
-						// If the goal is not feasible
-						if (xgoal == 0 || ygoal == 0 || zgoal == 0)
-						{
-							// set the goal to the previous
-							xgoal = xgoalprev;
-							ygoal = ygoalprev;
-							zgoal = zgoalprev;
-
-							if (!firstPassComplete)
-							{
-								goalPass = false;		
-							}
-							// Indicate that a goal has been received
-
-						} // if (xgoal == 0 || ygoal == 0 || zgoal == 0)
-						else
-						{
-
-							// Otherwise, set the previous goal to the current
-							xgoalprev = xgoal;
-							ygoalprev = ygoal;
-							zgoalprev = zgoal;
-
-						} // if (xgoal == 0 || ygoal == 0 || zgoal == 0)
+						xgoalprev = xgoal;
+						ygoalprev = ygoal;
+						zgoalprev = zgoal;
 
 					}
 
@@ -3560,6 +3562,12 @@ void Planner::gnc_connection_thread()
 
 		_interface_loops++;
 
+		// Non-blocking map recv() (see process_receiving call above) means this loop no longer
+		// blocks waiting for data, so without a yield here it busy-spins at ~100% of a core --
+		// starving everything else on the box, including octomap_server, whose TF message-filter
+		// queue then overflows waiting to be scheduled. 1ms is far below this loop's own channel
+		// intervals, so it doesn't reintroduce the stalls the non-blocking change fixed.
+		usleep(1000);
 
 	} // while(!exit_thread)
 	

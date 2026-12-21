@@ -497,7 +497,7 @@ void GOAL_GENERATION::simulator_socket_thread(LOGGER* log)
 			if (client.socket_active[0])
 			{
 				char mapBuffer[300000];
-				bytes_read_map = client.sockets[0]->process_receiving(mapBuffer,300000*sizeof(char),0);
+				bytes_read_map = client.sockets[0]->process_receiving(mapBuffer,300000*sizeof(char),1);
 			
 				// if (bytes_read_map == 300000)
 				// {
@@ -765,6 +765,13 @@ void GOAL_GENERATION::simulator_socket_thread(LOGGER* log)
 		// }
 
 		_interface_loops++;
+
+		// Non-blocking map recv() (see process_receiving call above) means this loop no longer
+		// blocks waiting for data, so without a yield here it busy-spins at ~100% of a core --
+		// starving everything else on the box, including octomap_server, whose TF message-filter
+		// queue then overflows waiting to be scheduled. 1ms is far below this loop's own channel
+		// intervals, so it doesn't reintroduce the stalls the non-blocking change fixed.
+		usleep(1000);
 
 	} // while(!exit_thread)
 

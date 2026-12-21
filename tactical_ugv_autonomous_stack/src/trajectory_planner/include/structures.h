@@ -136,6 +136,7 @@ struct MPC_Params {
 	// Eigen::MatrixXf eig_Qf;
 	Eigen::MatrixXf eig_R_rf_og;
 	Eigen::MatrixXf eig_R_rf;
+	Eigen::MatrixXf eig_R_rf_tilde; // undiscounted base copy of eig_R_rf (paper Eq. 3.37 discount applies to the Mayer term too)
 	Eigen::MatrixXf eig_qf;
 	Eigen::MatrixXf eig_qf_tilde;
 
@@ -144,6 +145,14 @@ struct MPC_Params {
 	string preset_path_filename;
 
 	float goal_tolerance;
+	// deceleration (m/s^2) used to ramp the velocity reference down to zero at the final goal
+	float a_brake = 1.0;
+	// Path stride (L'Afflitto Sec. 3.4.6-3.4.7) as a path length: each segment aims at the waypoint
+	// this far along the path past the previous segment goal (or past the closest point, segment 0)
+	float stride_length_m = 1.0;
+	// Paper mu_18 (Eq. 3.47b): blend of incoming (1) vs outgoing (0) path direction for the
+	// end-of-segment velocity direction at the stride waypoint
+	float end_direction_blend = 0.0;
 
 	int line_search_style;
 
@@ -276,6 +285,8 @@ struct Matrix_Set { //a collection of pre-allocated matrices to speed things up
 		cholYblox_onDiag = new Eigen::MatrixXf[rules.T];
 
 		X_goal = Eigen::Map<Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic>>(new float[system.n*1], system.n, 1);
+		X_goal_stage = Eigen::MatrixXf::Zero(system.n, 1);
+		X_start = Eigen::MatrixXf::Zero(system.n, 1);
 		
 		X_mod = Eigen::Map<Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic>>(new float[system.n*rules.T], system.n, rules.T);
 		U_mod = Eigen::Map<Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic>>(new float[system.m*rules.T], system.m, rules.T);
@@ -395,7 +406,10 @@ struct Matrix_Set { //a collection of pre-allocated matrices to speed things up
 	int _T, _n, _m, v = 0;
 	bool initial_run;
 
-	Eigen::MatrixXf X_goal;
+	Eigen::MatrixXf X_goal;       // terminal (Mayer) target: the stride waypoint, with the end-of-segment velocity
+	Eigen::MatrixXf X_goal_stage; // stage (Lagrangian) target: waypoint/obstacle blend p of paper Eq. 3.40
+	Eigen::MatrixXf X_start;      // initial state the segment's dynamics start from: the measured vehicle state for
+	                              // segment 0, the previous segment's terminal state for later segments (path stride chaining)
 	Eigen::MatrixXf U_goal;
 	Eigen::MatrixXf X_mod;
 	Eigen::MatrixXf U_mod;

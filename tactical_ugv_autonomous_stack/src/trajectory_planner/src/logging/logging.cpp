@@ -10,6 +10,7 @@
 
 // Custom header files
 #include "logging.h"
+#include <cstdlib>
 
 auto logger_time_start = std::chrono::high_resolution_clock::now();
 
@@ -34,11 +35,16 @@ LOGGER::~LOGGER()
 int LOGGER::openLogFile(const string& file_name)
 {
 
-  	message_of.open("../../Diagnostic_Logs/Dgnstc_" + file_name + "_Log.txt");
+  	// Per-run folder from the launch file (UGV_LOG_DIR); falls back to the shared
+	// Diagnostic_Logs/ folder when the binary is run by hand.
+	const char* env_log_dir = std::getenv("UGV_LOG_DIR");
+	const string log_dir = (env_log_dir && *env_log_dir) ? env_log_dir : "../../Diagnostic_Logs";
+	const string log_path = log_dir + "/Dgnstc_" + file_name + "_Log.txt";
+	message_of.open(log_path);
 
 	if (!message_of) 
 	{
-		cout << "Unable to open file: ../../Diagnostic_Logs/Dgnstc_" + file_name + "_Log.txt" << endl;
+		cout << "Unable to open file: " + log_path << endl;
 		message_of_status = 0;
 	}
 	else

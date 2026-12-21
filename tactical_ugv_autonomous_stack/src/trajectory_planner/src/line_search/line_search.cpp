@@ -28,10 +28,9 @@ float objective_function_value(F_MPC_UNCUT* fmpc, Eigen::MatrixXf* X, Eigen::Mat
 	Eigen::MatrixXf temp;
 	temp = Eigen::MatrixXf::Zero(1,1);
 
-	goal_n(0,0) = (*fmpc).goal(0,0); // x
-	goal_n(1,0) = (*fmpc).goal(1,0); // y
-	goal_n(2,0) = 0.0;               // target zero xdot at the goal (chi has no heading/z state)
-	goal_n(3,0) = 0.0;               // target zero ydot at the goal
+	// Same targets as the solver (gfgphp.cpp): stage terms about X_goal_stage, terminal about X_goal
+	goal_n = (*fmpc).bomt.X_goal;
+	Eigen::MatrixXf goal_stage_n = (*fmpc).bomt.X_goal_stage;
 
 	for (int i = 0; i < (*fmpc).mpc_params.T-1; i++)
 	{
@@ -48,7 +47,7 @@ float objective_function_value(F_MPC_UNCUT* fmpc, Eigen::MatrixXf* X, Eigen::Mat
 		tildeq[i].block(0,0,(*fmpc).quadrotor.n,1) = (*fmpc).mpc_params.eig_q_rk[i];
 		tildeq[i].block((*fmpc).quadrotor.n,0,(*fmpc).quadrotor.m,1) = (*fmpc).mpc_params.eig_q_lambda_k[i];
 
-		Zk[i].block(0,0,(*fmpc).quadrotor.n,1) = Xs.col(i) - goal_n;
+		Zk[i].block(0,0,(*fmpc).quadrotor.n,1) = Xs.col(i) - goal_stage_n;
 		Zk[i].block((*fmpc).quadrotor.n,0,(*fmpc).quadrotor.m,1) = Us.col(i);
 
 		for (int ii = 0; ii < (*fmpc).mpc_params.h[segment_number].rows(); ii++)

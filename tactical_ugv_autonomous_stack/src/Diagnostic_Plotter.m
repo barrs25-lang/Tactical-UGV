@@ -15,7 +15,9 @@ clc;
 %% Get Data from directory
 
 % Choose Diagnostic directory
-dataDirectory = 'Diagnostic_Logs';%uigetdir(pwd, 'Diagnostic_Logs');
+% Each launch writes to Diagnostic_Logs/runs/<timestamp>/; 'latest' links to the newest run.
+% For an older run use e.g. fullfile('Diagnostic_Logs', 'runs', '2026-12-07_14-03-11').
+dataDirectory = fullfile('Diagnostic_Logs', 'latest');%uigetdir(pwd, 'Diagnostic_Logs');
 
 if isequal(dataDirectory, 0)
     error('No diagnostic log directory was selected.');

@@ -5,21 +5,24 @@
 //Note: "Boyd" refers to the paper "Fast Model Predictive Control Using Online Optimization"
 //Note: "Richards" refers to the paper "Fast Model Predictive Control with Soft Constraints"
 //////////////////////////////////////////////
-// \tilde{R}_r: (n x n) -- placeholder quadratic weights on [x, y, xdot, ydot] tracking error
-800  0   0   0
-0   800   0   0
-0   0   80  0
-0   0   0   80
+// \tilde{R}_r: (n x n) -- quadratic weights on [x, y, xdot, ydot] tracking error
+// xdot/ydot track the segment velocity reference (cruise speed along the path, zero only at the
+// final goal -- see set_goal_velocity_reference). Was 8000 with a zero velocity reference, which
+400 0   0   0
+0   200 0   0
+0   0  200  0
+0   0   0  200
 //////////////////////////////////////////////
 // R_r,f: (n x n) -- placeholder quadratic weights on final [x, y, xdot, ydot] tracking error
-4000  0    0    0
-0    4000  0    0
-0    0    400 0
-0    0    0    400
+40000  0    0    0
+0    40000  0    0
+0    0    400    0
+0    0    0    40
 //////////////////////////////////////////////
-// R_{\lambda} (m x m) -- placeholder quadratic weights on virtual control [lambda_x, lambda_y]
-10  0
-0  10
+// R_{\lambda} (m x m) -- quadratic weights on virtual control (acceleration) [lambda_x, lambda_y]
+// Was 100 (too sluggish), then 5 (solver sat on the acceleration limit); 20 is a middle ground.
+50  0
+0  50
 //////////////////////////////////////////////
 // tilde_R_{r,\lambda} (n x m)
 0 0
@@ -47,7 +50,10 @@
 4
 //////////////////////////////////////////////
 //num_iterations: see discussion of Kmax in Boyd chapter 4 section B, 'Fixed Iteration Limit'
-5
+// Was 5: plans stopped well short of the optimum (e.g. heading 0.09 rad toward a goal at 0.88 rad);
+// check iters/res_sq/converged in Dgnstc_TRAJECTORY_PLANNER_DIAG_Log.txt
+// With the solver fixes (12-01) the plan settles by ~8 iterations (offline harness); 10 leaves margin.
+15
 //////////////////////////////////////////////
 //residual_tolerance: see discussion of eqn. 8 in Boyd
 0.001
@@ -75,32 +81,40 @@
 //////////////////////////////////////////////
 //rho: see Richards section 3.3 'Implementation' step 4.b
 // AKA \mu_13
-5.0
+1.0
 //////////////////////////////////////////////
 //gamma: see Richards section 3.3 'Implementation' step 4.b
+// Kept at 5: with the corrected soft-constraint Hessian, 5 settled to a lower residual (~0.16) than 2 (~15, noisier).
 5
 //////////////////////////////////////////////
 // Weighting on waypoint \mu_{10} and obstacle \mu_{11} following in the objective function.
 // See Equation 9 of Marshall et al. (1 >= \mu_{10} > 0, \mu_{11} >= 0).
+// = L'Afflitto Eq. 3.40 mu_13 / mu_14: stage target p = (mu_10*r_hat + (1-mu_10)*f*r_obs)/c,
+// position weight x c^2, c = mu_10 + (1-mu_10)*f, f = f_sat(mu_11*(r_hat_k - r_obs)).
+// mu_10 = 1: pure waypoint following ("reckless"); mu_10 < 1: coast obstacles for shelter.
 1.0 10.0
 //////////////////////////////////////////////
-// mu_14: minimum distance from obstacles to drive at speed mu_18
-1.0
-//////////////////////////////////////////////
-// mu_15: maximum distance from obstacles to drive at speed mu_18
-2.0
-//////////////////////////////////////////////
-// mu_16: slope of desired speed increase
-1.0
-//////////////////////////////////////////////
-// mu_17: desired speed when too close to obstacles
+// Cruise-speed schedule (desired_speed() in f_mpc_trajectory.cpp), from clearance d between the
+// segment goal and the nearest obstacle point:
+//   d <= mu_14: mu_17;  mu_14 < d < mu_15: mu_17 + mu_16*(d - mu_14), capped at mu_18;
+//   d >= mu_15: mu_18;  always capped at mu_19. Ramped to 0 at the final goal via a_brake.
+// mu_14: clearance (m) below which the vehicle creeps at mu_17
 0.5
 //////////////////////////////////////////////
-// mu_18: desired speed when at ideal distance from obstacles (between mu_14 and mu_15)
-2.0
+// mu_15: clearance (m) at and above which the vehicle cruises at mu_18
+1.5
 //////////////////////////////////////////////
-// mu_19: maximum distance from obstacles, caps speed
-5.0
+// mu_16: slope of desired speed increase between mu_14 and mu_15 ((m/s)/m)
+1.0
+//////////////////////////////////////////////
+// mu_17: desired speed when too close to obstacles (m/s)
+0.3
+//////////////////////////////////////////////
+// mu_18: cruise speed when clear of obstacles (m/s)
+0.5
+//////////////////////////////////////////////
+// mu_19: absolute cap on the desired speed (m/s)
+0.7
 //////////////////////////////////////////////
 // discount_form: 0: linear, 1: exponential, 2: hyperbolic
 0
@@ -114,8 +128,22 @@
 // mu_23: hyperbolic discount rate (0 < mu_23)
 1.0
 //////////////////////////////////////////////
-// Path stride \nu_X: Number of waypoints to skip in the planned path for boundary condition
+// \nu_X: number of MPC segments planned per episode (the path stride itself is stride_length_m below)
 5
 //////////////////////////////////////////////
 // Collision avoidance constraints soft offset \in (0,1)
 0.975
+//////////////////////////////////////////////
+// a_brake: deceleration (m/s^2) used to ramp the velocity reference to zero at the final goal
+// (v_ref <= sqrt(2*a_brake*distance_to_final_goal))
+1.0
+//////////////////////////////////////////////
+// stride_length_m: path stride (L'Afflitto Sec. 3.4.6-3.4.7) as a path length (m). Each segment
+// aims at the waypoint this far along the path past the previous segment's goal; the waypoints in
+// between are not traversed, only approximated by the cost. ~ cruise speed * T * delta_t.
+1.0
+//////////////////////////////////////////////
+// end_direction_blend: paper mu_18 (Eq. 3.47b), in [0,1]. Direction of the end-of-segment velocity at
+// the stride waypoint: 1 = incoming path direction, 0 = outgoing path direction (less aggressive at
+// sharp turns per the paper). Directions are measured over half a stride of path length.
+0.0

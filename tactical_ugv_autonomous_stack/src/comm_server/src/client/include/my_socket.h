@@ -15,8 +15,25 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <cerrno>
 
 using namespace std;
+
+// Diagnostic: appends a single line to a fixed, process-agnostic file so the connect/handshake
+// sequence of every active socket (across whichever of the 4 legacy binaries links this header)
+// can be inspected without a live terminal attached -- used to pin down which named socket's
+// initial handshake send is raising SIGPIPE.
+inline void socket_diag_log(const char* tag, const string& name, int port_num, long ret, int err)
+{
+	FILE* diagf = fopen("/tmp/socket_diag.log", "a");
+	if (diagf)
+	{
+		fprintf(diagf, "%s name=%s port=%d pid=%d ret=%ld errno=%d (%s)\n",
+			tag, name.c_str(), port_num, (int)getpid(), ret, err, err ? strerror(err) : "-");
+		fflush(diagf);
+		fclose(diagf);
+	}
+}
 
 class SOCKET {
 public:
@@ -70,11 +87,15 @@ public:
 		// if (flag == 0)
 		// {
 			// send(sockfd, message, SIZE, MSG_WAITALL);
-			
+
 		// }
 		// else
 		// {
-			send(sockfd, message, SIZE, MSG_DONTWAIT);
+			// MSG_NOSIGNAL: a broken-pipe write (peer not yet accepting, or already gone) returns
+			// -1/EPIPE instead of raising SIGPIPE. Without it, a slow-starting bridge under CPU
+			// load could take down this whole process via the SIGPIPE handler's exit(0) -- see
+			// process_sending_initial_transmission() below, where this was confirmed live.
+			send(sockfd, message, SIZE, MSG_DONTWAIT | MSG_NOSIGNAL);
 
 		// }
 		//send(sockfd, message, SIZE, MSG_DONTWAIT);
@@ -83,13 +104,21 @@ public:
 
 	}
 
-	void process_sending_initial_transmission() 
+	void process_sending_initial_transmission()
 	{
 
 		char message[30] = "Hi this is client 1.";
 
 		cout << "Sending message to server through " << name << endl;
-		send(sockfd, message, sizeof(message), MSG_DONTWAIT);
+		socket_diag_log("BEFORE_INITIAL_SEND", name, port_num, 0, 0);
+		// MSG_NOSIGNAL: this handshake send fires right after connect() succeeds, racing the
+		// bridge's own accept()/startup. Under CPU load the bridge can be too slow to be ready,
+		// and a plain send() would raise SIGPIPE here -- caught by this process's own signal(SIGPIPE, ...)
+		// handler, which calls exit(0), making the whole process look like it "finished cleanly"
+		// seconds into startup. MSG_NOSIGNAL turns that into an ordinary -1/EPIPE return instead.
+		ssize_t sent = send(sockfd, message, sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL);
+		int saved_errno = errno;
+		socket_diag_log("AFTER_INITIAL_SEND", name, port_num, (long)sent, sent < 0 ? saved_errno : 0);
 		cout << "Sent!" << endl;
 		socket_connected = 1;
 
@@ -158,15 +187,24 @@ public:
 		serverInfo.sin_port = htons(port_num);
 
 		cout << "Waiting to connect " << name << " over port: " << port_num << endl;
-		while(!(*gg_exit_thread)) 
+		while(!(*gg_exit_thread))
 		{
 			err = connect(sockfd,(struct sockaddr *)&serverInfo,sizeof(serverInfo));
 	    	if(err!=-1)
 			{
 
 				cout << "Connected " << name << " on port: " << port_num << endl;
+				socket_diag_log("CONNECTED", name, port_num, 0, 0);
 				break;
 			}
+
+			// A failed connect() returns immediately (ECONNREFUSED when nothing is listening
+			// yet), so without a delay this retries as a tight 100%-CPU spin for as long as the
+			// other side takes to come up -- across all 4 legacy binaries' bridge-startup races,
+			// that's a real contributor to the system load seen when several of them are
+			// reconnecting at once. The socket's actual use (legacy comm_server at ~10-20Hz) has
+			// no latency requirement anywhere near 10ms.
+			usleep(10000);
 		}
 
 		if (!(*gg_exit_thread))

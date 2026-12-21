@@ -13,6 +13,7 @@
 // List include files
 #include "constraint.h"
 #include <my_client.h>
+#include <cstdlib>
 
 // Constructor
 CONSTRAINT::CONSTRAINT()
@@ -51,6 +52,20 @@ int flightstackinterface_loops, collision_avoidance_loops;
 // OUTPUTS: none
 void quit_handler( int sig )
 {
+
+	// Diagnostic: quit_handler calls exit(0) for every signal it catches (SIGINT, SIGPIPE,
+	// SIGSEGV, SIGTERM), so ROS always reports "process has finished cleanly" regardless of
+	// which one actually fired. Log the real signal number to a fixed file so a crash isn't
+	// silently indistinguishable from a normal shutdown.
+	{
+		FILE* sigf = fopen("/tmp/constraint_gen_signal.log", "a");
+		if (sigf)
+		{
+			fprintf(sigf, "QUIT_HANDLER sig=%d pid=%d\n", sig, (int)getpid());
+			fflush(sigf);
+			fclose(sigf);
+		}
+	}
 
 	// If the user pressed ctrl+c
   	if (sig == SIGINT)
@@ -308,7 +323,10 @@ bool CONSTRAINT::init_constraint_generator(struct System* quad)
 	if (log3.is_open() != 1)
 	{
 		
-		log3.open("../../Diagnostic_Logs/Dgnstc_COLLISION_AVOIDANCE_Log.txt");
+		// Per-run folder from the launch file (UGV_LOG_DIR), else the shared Diagnostic_Logs/
+		const char* env_log_dir = std::getenv("UGV_LOG_DIR");
+		const std::string log_dir = (env_log_dir && *env_log_dir) ? env_log_dir : "../../Diagnostic_Logs";
+		log3.open(log_dir + "/Dgnstc_COLLISION_AVOIDANCE_Log.txt");
 
 	} // if (log3.is_open() != 1)
 
@@ -381,11 +399,14 @@ bool CONSTRAINT::init_constraint_generator(struct System* quad)
 
 	std::cout << ">> Threads started." << std::endl;
 
-	// While loop to ensure the program does not exit
+	// While loop to ensure the program does not exit -- all real work happens in the
+	// flightstack-interface/collision-avoidance threads started above, so the main thread just
+	// waits here for exit_thread (set by quit_handler). An empty spin pins a full CPU core for
+	// the program's entire runtime for no reason; sleep between checks instead.
 	while(!exit_thread)
 	{
-		
-		// ensures the program does not exit
+
+		usleep(10000);
 
 	} // while(!exit_thread)
 
@@ -488,21 +509,45 @@ void CONSTRAINT::collision_avoidance_thread(struct System* quad)
 		// usleep(1400000);
 		usleep(10000);
 
+		// Diagnostic: per-stage wall-clock timing for one full collision-avoidance cycle,
+		// logged to the same file as the halfspace output (log3) so it's visible without
+		// needing a live terminal attached to this process.
+		auto stage_t0 = std::chrono::high_resolution_clock::now();
+
 		// Setup the problem, read in data
 		setup_problem(quad);
-		
+		auto stage_t1 = std::chrono::high_resolution_clock::now();
+
 		// Run SDPA to find the parent ellipsoid, and find centers for child ellipsoids
 		determineCenters(quad);
+		auto stage_t2 = std::chrono::high_resolution_clock::now();
 
 		// Run SDPA to find child ellipsoids
 		quadraticDiscrimination(quad);
+		auto stage_t3 = std::chrono::high_resolution_clock::now();
 
 
 		// Determine the "close points", points that are close to the ellipsoids
 		closePoints();
+		auto stage_t4 = std::chrono::high_resolution_clock::now();
 
 		// Determine a convex hull
 		fastApproximateConvexHull();
+		auto stage_t5 = std::chrono::high_resolution_clock::now();
+
+		if (_loggingEnabled)
+		{
+			std::chrono::duration<double> d_setup = stage_t1 - stage_t0;
+			std::chrono::duration<double> d_centers = stage_t2 - stage_t1;
+			std::chrono::duration<double> d_quad = stage_t3 - stage_t2;
+			std::chrono::duration<double> d_close = stage_t4 - stage_t3;
+			std::chrono::duration<double> d_hull = stage_t5 - stage_t4;
+			std::chrono::duration<double> d_total = stage_t5 - stage_t0;
+			log3 << "CYCLE_TIMING_DIAG run=" << (runcount+1) << " M=" << M
+				 << " setup=" << d_setup.count() << " determineCenters=" << d_centers.count()
+				 << " quadraticDiscrimination=" << d_quad.count() << " closePoints=" << d_close.count()
+				 << " fastApproximateConvexHull=" << d_hull.count() << " total=" << d_total.count() << std::endl;
+		}
 
 		cout << "Runs: " << ++runcount << endl;
 
@@ -716,14 +761,14 @@ bool CONSTRAINT::quadraticDiscrimination(struct System* quad)
 			// If the user selected the stable but slow setting
 			// Problem1.setParameterType(SDPA::PARAMETER_STABLE_BUT_SLOW);
 			Problem1.setParameterType(SDPA::PARAMETER_UNSTABLE_BUT_FAST);
-			// Problem1.setParameterMaxIteration(_SDPA_params[0]);//100
-			// Problem1.setParameterEpsilonStar(_SDPA_params[1]);//1*10^(-7));
-			// Problem1.setParameterEpsilonDash(_SDPA_params[2]);//1*10^(-7));
-			// Problem1.setParameterLambdaStar(_SDPA_params[3]);//100000);
-			// Problem1.setParameterOmegaStar(_SDPA_params[4]);//1000);
-			// Problem1.setParameterBetaStar(_SDPA_params[5]);//0.1);
-			// Problem1.setParameterBetaBar(_SDPA_params[6]);//0.2);
-			// Problem1.setParameterGammaStar(_SDPA_params[7]);//0.9);;
+			Problem1.setParameterMaxIteration(_SDPA_params[0]);//100
+			Problem1.setParameterEpsilonStar(_SDPA_params[1]);//1*10^(-7));
+			Problem1.setParameterEpsilonDash(_SDPA_params[2]);//1*10^(-7));
+			Problem1.setParameterLambdaStar(_SDPA_params[3]);//100000);
+			Problem1.setParameterOmegaStar(_SDPA_params[4]);//1000);
+			Problem1.setParameterBetaStar(_SDPA_params[5]);//0.1);
+			Problem1.setParameterBetaBar(_SDPA_params[6]);//0.2);
+			Problem1.setParameterGammaStar(_SDPA_params[7]);//0.9);;
 
 		// } // else if (parameterType == 2)
 		// else
@@ -803,6 +848,23 @@ bool CONSTRAINT::quadraticDiscrimination(struct System* quad)
 			coefficient[1] = -(x1 - bCenters(k-1,0)) * (x1 - bCenters(k-1,0));
 			coefficient[2] = -(x2 - bCenters(k-1,1)) * (x2 - bCenters(k-1,1));
 			coefficient[3] = -(x3 - bCenters(k-1,2)) * (x3 - bCenters(k-1,2));
+
+			// Distance-from-center filter (same locality bound and rationale as the one added to
+			// determineCenters(): a real-time system only ever has a partially-explored map, so
+			// there's no reason to feed every point ever seen into this child ellipsoid's SDP --
+			// only points near its own center are relevant to separating it from the vehicle).
+			// CYCLE_TIMING_DIAG measured this function (unfiltered) taking ~1.4s/cycle at
+			// M=12000 points -- most of that is this per-point SDP input-build, so cutting M down
+			// to just the nearby points is the actual fix, not a micro-optimization.
+			{
+				float qd_distSq = -coefficient[1] - coefficient[2] - coefficient[3];
+				float qd_dist = qd_distSq > 0.0f ? sqrt(qd_distSq) : 0.0f;
+				if (qd_dist > _bar_v)
+				{
+					continue;
+				}
+			}
+
 			coefficient[4] = -2 * (x1 - bCenters(k-1,0)) * (x2 - bCenters(k-1,1));
 			coefficient[5] = -2 * (x1 - bCenters(k-1,0)) * (x3 - bCenters(k-1,2));
 			coefficient[6] = -2 * (x2 - bCenters(k-1,1)) * (x3 - bCenters(k-1,2));
@@ -965,6 +1027,21 @@ void CONSTRAINT::closePoints()
 			Y_temp(1,0) = y[(k-1) * dimensions + 1];
 			Y_temp(2,0) = y[(k-1) * dimensions + 2];
 
+			// Distance-from-center filter: same locality bound as quadraticDiscrimination() and
+			// determineCenters() -- this ellipsoid was only ever fit against points within _bar_v
+			// of its own center, so a point beyond that radius can't meaningfully be "close" to
+			// it and isn't worth the full matrix-norm test below. Cuts this loop from map_size
+			// (12000+ in practice) down to the same handful of nearby points those functions use.
+			{
+				float cp_dx = Y_temp(0,0) - bCenters(i,0);
+				float cp_dy = Y_temp(1,0) - bCenters(i,1);
+				float cp_dz = Y_temp(2,0) - bCenters(i,2);
+				if (cp_dx*cp_dx + cp_dy*cp_dy + cp_dz*cp_dz > _bar_v*_bar_v)
+				{
+					continue;
+				}
+			}
+
 			// Compute the distance between the center of the ellipsoid and the point ( (x-xc)T P (x-xc) <= 1 )
 			Y_xC = Y_temp - bCenters.row(i).transpose();
 
@@ -1029,6 +1106,17 @@ void CONSTRAINT::closePoints()
 		Y_temp(0,0) = y[(k-1) * dimensions];
 		Y_temp(1,0) = y[(k-1) * dimensions + 1];
 		Y_temp(2,0) = y[(k-1) * dimensions + 2];
+
+		// Distance-from-xC filter: same rationale as above, for the parent ellipsoid this time.
+		{
+			float cp_dx = Y_temp(0,0) - xC[0];
+			float cp_dy = Y_temp(1,0) - xC[1];
+			float cp_dz = Y_temp(2,0) - xC[2];
+			if (cp_dx*cp_dx + cp_dy*cp_dy + cp_dz*cp_dz > _bar_v*_bar_v)
+			{
+				continue;
+			}
+		}
 
 		Y_xC = Y_temp - xC;
 
@@ -1843,14 +1931,19 @@ bool CONSTRAINT::determineCenters(struct System* quad)
 	// }
 
 	Problem.setParameterLowerBound(-1000000000.0);
-	// Problem.setParameterMaxIteration(_SDPA_params[0]);//100
-	// Problem.setParameterEpsilonStar(_SDPA_params[1]);//1*10^(-7));
-	// Problem.setParameterEpsilonDash(_SDPA_params[2]);//1*10^(-7));
-	// Problem.setParameterLambdaStar(_SDPA_params[3]);//100000);
-	// Problem.setParameterOmegaStar(_SDPA_params[4]);//1000);
-	// Problem.setParameterBetaStar(_SDPA_params[5]);//0.1);
-	// Problem.setParameterBetaBar(_SDPA_params[6]);//0.2);
-	// Problem.setParameterGammaStar(_SDPA_params[7]);//0.9);;
+	Problem.setParameterMaxIteration(_SDPA_params[0]);//100
+	Problem.setParameterEpsilonStar(_SDPA_params[1]);//1*10^(-7));
+	Problem.setParameterEpsilonDash(_SDPA_params[2]);//1*10^(-7));
+	Problem.setParameterLambdaStar(_SDPA_params[3]);//100000);
+	// omegaStar/betaBar hardcoded here (not from the shared _SDPA_params array) because
+	// Constraint_params.txt's own comments document different working values for the two
+	// different SDP problem types solved in this file -- MIN_DIST_CNTR vs MIN_DIST -- and this
+	// Problem instance (output: MIN_DIST_Vars) is the MIN_DIST one. Problem1 in
+	// quadraticDiscrimination() keeps reading the shared array values.
+	Problem.setParameterOmegaStar(20.0);   // "20 works for MIN_DIST" per Constraint_params.txt
+	Problem.setParameterBetaStar(_SDPA_params[5]);//0.1);
+	Problem.setParameterBetaBar(0.2);      // "0.2 works for MIN_DIST" per Constraint_params.txt
+	Problem.setParameterGammaStar(_SDPA_params[7]);//0.9);;
 
 	// Set up problem blocks and dimensions
 	Problem.inputConstraintNumber(8);
@@ -1895,6 +1988,14 @@ bool CONSTRAINT::determineCenters(struct System* quad)
 	float coefficient[7 + 1] = { 0 }; // Extra one for populating F0
 	coefficient[0] = 0.0f;
 
+	// --- SDP input instrumentation: track the obstacle-point distance distribution and how
+	// many map points actually get fed into the solve, so a failing (non-pdOPT) solve can be
+	// correlated against what data produced it instead of just seeing the failure after the fact.
+	int diag_includedPoints = 0;
+	float diag_minDist = 1.0e30f;
+	float diag_maxDist = -1.0e30f;
+	double diag_sumDist = 0.0;
+
 	// Iterate over number of points in the point cloud
 	cout << "map_size: " << map_size << endl;
 
@@ -1915,10 +2016,33 @@ bool CONSTRAINT::determineCenters(struct System* quad)
 		coefficient[1] = -(x1 - xC[0]) * (x1 - xC[0]);
 		coefficient[2] = -(x2 - xC[1]) * (x2 - xC[1]);
 		coefficient[3] = -(x3 - xC[2]) * (x3 - xC[2]);
+
+		// Distance-from-xC filter: this loop previously had no locality bound at all, so
+		// determineCenters() was handing the SDP a single separating-ellipsoid problem spanning
+		// every point in the whole explored map -- instrumentation showed obstacle points from
+		// ~0.2m to ~28m from the vehicle landing in the same solve, which is why it kept
+		// returning pUNBD/pINF_dFEAS instead of pdOPT (no single reasonably-sized ellipsoid can
+		// separate the vehicle from both a 0.2m-away point and a 28m-away point at once).
+		// quadraticDiscrimination() already scopes itself to nearby "alarming" points via
+		// _bar_v; determineCenters() needs the same locality bound, since it's the function that
+		// actually produces the ellipsoid used downstream for the close-point test.
+		{
+			float diag_distSq = -coefficient[1] - coefficient[2] - coefficient[3];
+			float diag_dist = diag_distSq > 0.0f ? sqrt(diag_distSq) : 0.0f;
+			if (diag_dist > _bar_v)
+			{
+				continue;
+			}
+			if (diag_dist < diag_minDist) diag_minDist = diag_dist;
+			if (diag_dist > diag_maxDist) diag_maxDist = diag_dist;
+			diag_sumDist += diag_dist;
+			diag_includedPoints++;
+		}
+
 		if (fabs(coefficient[1]) < 0.01 && fabs(coefficient[2]) < 0.01 && fabs(coefficient[3]) < 0.01)
 		{
 			continue;
-		}		
+		}
 		coefficient[4] = -2 * (x1 - xC[0]) * (x2 - xC[1]);
 		coefficient[5] = -2 * (x1 - xC[0]) * (x3 - xC[2]);
 		coefficient[6] = -2 * (x2 - xC[1]) * (x3 - xC[2]);
@@ -1926,9 +2050,9 @@ bool CONSTRAINT::determineCenters(struct System* quad)
 
 		// load F matrices
 		// Iterate over the number of constraints
-		for (int j = 0; j < Problem.getConstraintNumber(); j++) 
+		for (int j = 0; j < Problem.getConstraintNumber(); j++)
 		{
-			
+
 			Problem.inputElement(j, 2, i, i, coefficient[j]);
 
 		} // for (int j = 0; j < Problem.getConstraintNumber(); j++)
@@ -1974,6 +2098,27 @@ bool CONSTRAINT::determineCenters(struct System* quad)
 	Problem.initializeUpperTriangle();
 	Problem.initializeSolve();
 	Problem.solve();
+
+	// --- SDP solve-result instrumentation: capture SDPA's own phase/iteration/objective
+	// programmatically (rather than only seeing "pdINF"/"dUNBD" printed to stdout by the
+	// library itself) and pair it with the input-data distribution captured above, so failing
+	// solves can be correlated against what obstacle configuration produced them.
+	{
+		char diag_phaseStr[100] = {0};
+		Problem.getPhaseString(diag_phaseStr);
+		double diag_meanDist = diag_includedPoints > 0 ? diag_sumDist / diag_includedPoints : 0.0;
+		cout << "SDP_DIAG determineCenters: phase=" << diag_phaseStr
+			<< " iter=" << Problem.getIteration()
+			<< " primalObj=" << Problem.getPrimalObj()
+			<< " dualObj=" << Problem.getDualObj()
+			<< " map_size=" << map_size
+			<< " included_pts=" << diag_includedPoints
+			<< " dist_min=" << diag_minDist
+			<< " dist_max=" << diag_maxDist
+			<< " dist_mean=" << diag_meanDist
+			<< " xC=(" << xC[0] << "," << xC[1] << "," << xC[2] << ")"
+			<< endl;
+	}
 
 	// Get times
 	end_time = std::chrono::high_resolution_clock::now();
@@ -2226,8 +2371,19 @@ void CONSTRAINT::flightstack_interface_thread(struct System* quad)
 			{
 
 				bytes_read_pose = client.sockets[2]->process_receiving(pose_recv_buffer,1000*sizeof(char),1);
-				// if (bytes_read_pose == 1000*sizeof(char))
-				// {
+				// Only parse pose_recv_buffer once something actually arrived this cycle. With a
+				// non-blocking recv() on a TCP stream, bytes_read_pose is -1 when nothing is
+				// available yet, but a successful read legitimately may not fill the full
+				// 1000-byte request in one call (TCP doesn't preserve message boundaries) -- an
+				// exact-size check here almost never passes, starving X0/V0 of real pose data.
+				// Just excluding the "-1, nothing new" case (so stale buffer contents from the
+				// last real read get reprocessed harmlessly) is enough to prevent the actual bug:
+				// a partial/garbled buffer that still passes the weak 'Q'/'!' check below but
+				// lacks a leading ',' at index 1 hitting the "else" branch with counter still 0,
+				// writing pose_recv[-1] (out-of-bounds vector access / heap corruption) -- that's
+				// guarded directly at the "else if (counter > 0)" below instead.
+				if (bytes_read_pose > 0)
+				{
 
 					pose_recv_string = pose_recv_buffer;
 					// cout << "pose recv:" << endl;
@@ -2249,7 +2405,7 @@ void CONSTRAINT::flightstack_interface_thread(struct System* quad)
 								counter++;
 								pose_recv.resize(counter);
 							}
-							else
+							else if (counter > 0)
 							{
 								pose_recv[counter-1] += pose_recv_string[i];
 							}
@@ -2286,7 +2442,7 @@ void CONSTRAINT::flightstack_interface_thread(struct System* quad)
 
 					}
 
-				// }
+				}
 
 				counter = 0;
 				quadPass = true;
@@ -2318,7 +2474,7 @@ void CONSTRAINT::flightstack_interface_thread(struct System* quad)
 				pthread_mutex_unlock(&map_lock);
 				pthread_mutex_lock(&map_lock);
 
-					bytes_read_map = client.sockets[0]->process_receiving(map,300000*sizeof(char),0);
+					bytes_read_map = client.sockets[0]->process_receiving(map,300000*sizeof(char),1);
 					// cout << "bytes_read_map: " << bytes_read_map << endl;
 
 					// cout << "map[0]: " << +map[0] << endl;
@@ -2487,7 +2643,14 @@ void CONSTRAINT::flightstack_interface_thread(struct System* quad)
 
 		// }
 
-		// _interface_loops++;		
+		// _interface_loops++;
+
+		// Non-blocking map recv() (see process_receiving call above) means this loop no longer
+		// blocks waiting for data, so without a yield here it busy-spins at ~100% of a core --
+		// starving everything else on the box, including octomap_server, whose TF message-filter
+		// queue then overflows waiting to be scheduled. 1ms is far below this loop's own channel
+		// intervals, so it doesn't reintroduce the stalls the non-blocking change fixed.
+		usleep(1000);
 
 	}
 

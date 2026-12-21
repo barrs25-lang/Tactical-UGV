@@ -24,6 +24,9 @@ extern bool time_to_exit;
 
 // LOGGER objects for logging messages, data, and runtimes.
 extern LOGGER log_f_mpc, log_f_mpc_data, log_f_mpc_runtime, log_f_mpc_goal_data, log_f_mpc_policy_data;
+// Per-plan tracking diagnostics (pose, path, every solve attempt with its constraints) -- see
+// log_plan_episode()/log_plan_attempt() in f_mpc_trajectory.cpp.
+extern LOGGER log_f_mpc_diag;
 
 // Constant integers capturing the map's dimensions
 extern const int grid_x;

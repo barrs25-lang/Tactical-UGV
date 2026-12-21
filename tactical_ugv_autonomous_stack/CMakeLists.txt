@@ -110,6 +110,29 @@ ament_target_dependencies(control_sequence_to_ackermann
   ackermann_msgs
 )
 
+# Translator node: republishes RViz's "2D Goal Pose" tool output (PoseStamped on /goal_pose) as
+# PointStamped on /ugv/goal -- the same topic/type goal_generation_bridge normally produces, so
+# path_planner_bridge consumes it identically either way. Selected in place of
+# goal_generation/goal_generation_bridge via the `manual_goal` launch argument (see
+# launch/bridge_nodes.launch.py and src/perception/rviz_goal_to_ugv_goal_node.cpp).
+add_executable(rviz_goal_to_ugv_goal src/perception/rviz_goal_to_ugv_goal_node.cpp)
+ament_target_dependencies(rviz_goal_to_ugv_goal
+  rclcpp
+  geometry_msgs
+)
+
+# ROS2 port of the Husky GNC stack's 2D A* (Husky_tactical_gnc gnc_p3/src/astar.cpp). Replaces the
+# legacy path_planner binary + path_planner_bridge when bridge_nodes.launch.py runs with
+# planner:=husky_astar (the default): consumes /ugv/map, /ugv/pose, /ugv/goal and publishes /ugv/path
+# directly, no socket hop. See the source file header for the frame/ordering contract.
+add_executable(husky_astar src/path_planner/src/husky_astar_node.cpp)
+target_link_libraries(husky_astar "${cpp_typesupport_target}")
+ament_target_dependencies(husky_astar
+  rclcpp
+  geometry_msgs
+  nav_msgs
+)
+
 install(TARGETS
   goal_generation_bridge
   path_planner_bridge
@@ -118,6 +141,8 @@ install(TARGETS
   octomap_to_voxelmap
   zed_odom_to_legacy_pose
   control_sequence_to_ackermann
+  rviz_goal_to_ugv_goal
+  husky_astar
   DESTINATION lib/${PROJECT_NAME}
 )
 

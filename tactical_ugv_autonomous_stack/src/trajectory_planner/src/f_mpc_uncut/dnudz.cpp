@@ -36,7 +36,8 @@ void dnudz(struct System* quadrotor, struct MPC_Params* mpc_rules, struct Matrix
 		(*BoMT).set_PtTdhPt_x[i].noalias() = (*quadrotor).eig_Fx_soft.transpose() *  (*BoMT).rho_i_x_vec.asDiagonal() * (*BoMT).rho_i_x_vec.asDiagonal() * (*BoMT).d_hat_x.col(i).asDiagonal() * (*quadrotor).eig_Fx_soft;
 
 		// Calculate mu_13 * F~_u^T * diag(d_hat_u) * F~_u
-		(*BoMT).set_PtTdhPt_u[i].noalias() = (*mpc_rules).mu_13 * (*quadrotor).eig_Fu_soft.transpose() * (*BoMT).d_hat_u.col(i).asDiagonal() * (*BoMT).d_hat_u.col(i).asDiagonal() * (*quadrotor).eig_Fu_soft;
+		// Hessian of softplus(mu_13*z) is mu_13^2*d_hat (was mu_13*d_hat^2)
+		(*BoMT).set_PtTdhPt_u[i].noalias() = (*mpc_rules).mu_13 * (*mpc_rules).mu_13 * (*quadrotor).eig_Fu_soft.transpose() * (*BoMT).d_hat_u.col(i).asDiagonal() * (*quadrotor).eig_Fu_soft;
 
 	} // for ( unsigned short int i = 0; i < (*mpc_rules).T; ++i )
 
@@ -45,7 +46,10 @@ void dnudz(struct System* quadrotor, struct MPC_Params* mpc_rules, struct Matrix
 	for ( unsigned short int i = 0; i < (*mpc_rules).T; ++i )
 	{
 		// Calculate Phi_Q
-		(*BoMT).set_Phi_x[i].noalias() = 2*(*mpc_rules).eig_R_rk[i] + (*BoMT).set_PTdP_x[i] +  (*BoMT).set_PtTdhPt_x[i]; // this is the Hessian of the cost function which includes the log-barrier function and KS function (only the blocks corresponding to the state)
+		// The terminal step's cost weight is R_rf (gfgphp: TwoQXf = 2 R_rf (x_T - X_goal)), not R_rk[T-1];
+		// using the stage weight made the terminal Newton step ~1e5 times too large.
+		const Eigen::MatrixXf& R_state = (i == (*mpc_rules).T-1) ? (*mpc_rules).eig_R_rf : (*mpc_rules).eig_R_rk[i];
+		(*BoMT).set_Phi_x[i].noalias() = 2*R_state + (*BoMT).set_PTdP_x[i] +  (*BoMT).set_PtTdhPt_x[i]; // this is the Hessian of the cost function which includes the log-barrier function and KS function (only the blocks corresponding to the state)
 
 		// Calculate (Phi_Q)^-1
 		(*BoMT).set_QInv[i].noalias() = (*BoMT).set_Phi_x[i].inverse();

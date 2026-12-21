@@ -3,6 +3,7 @@
 
 
 #include <read_files.h>
+#include <sstream>
 #include <logging.h>
 #include <Eigen/Dense>
 #include <structures.h>
@@ -55,6 +56,11 @@ private:
 	void find_new_waypoint(Eigen::MatrixXf* goal, float* xdiff, float* ydiff, float* zdiff);
 	float fsat(Eigen::MatrixXf* arg);
 	void find_closest_obstacle(Eigen::MatrixXf* temp_goal_pos, int segment_number);
+	float desired_speed(float clearance);
+	void set_goal_velocity_reference(int path_index);
+	int advance_along_path(int start_index, float length);
+	void log_plan_episode();
+	void log_plan_attempt(int segment_number, int goal_index, bool solved, bool accepted, Eigen::MatrixXf* X);
 	void update_weighting_matrices(int segment_number, bool success);
 	void update_and_discount_weighting_matrices(int segment_number, bool success);
 	bool compute_force_steering_for_lambda_k_and_g_barrier(Eigen::MatrixXf* chi, Eigen::MatrixXf* lambda);
@@ -125,6 +131,16 @@ private:
 
 	// keeps track of nearest waypoint in the planned path
 	int traj_iterator = 0;
+	// Path-stride bookkeeping (see advance_along_path / compute_box_constraints)
+	int last_success_goal_idx = 0;
+	int seg_start_goal_idx = 0;
+	// Last end-of-segment direction d_hat (paper Eq. 3.47b), logged in the DIAG ATTEMPT line
+	float last_end_dir_x = 0.0, last_end_dir_y = 0.0;
+	// Paper Eq. 3.40 coasting factor c of the last weighting update (logged)
+	float coast_c = 1.0;
+	// fmpcsolve convergence: last squared residual norm and iterations run (logged)
+	float last_solve_res = 0.0;
+	int last_solve_iters = 0;
 	int prev_traj_iterator = -1;
 
 	// Keeps track of how many times planning a segment failed

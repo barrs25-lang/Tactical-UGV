@@ -90,28 +90,67 @@ bool F_MPC_UNCUT::compute_force_steering_for_lambda_k_and_g_barrier(Eigen::Matri
 {
 
 	// Define eigen matrices to store various values necessary for computing F_x, delta_f, and g_barrier
-	Eigen::MatrixXf chi_dot_k = Eigen::MatrixXf::Zero(quadrotor.n, mpc_params.T);
 	Eigen::MatrixXf G_inv_k = Eigen::MatrixXf::Zero(2,2);
 	Eigen::MatrixXf f_pos_k = Eigen::MatrixXf::Zero(2,1);
 	Eigen::MatrixXf accel_target_k = Eigen::MatrixXf::Zero(2,mpc_params.T);
 
-	// Heading and yaw rate are treated as measured/exogenous quantities in G_pos(psi) and f_pos(.),
-	// not as states of chi (see Sec. 2-3 of ugv_feedback_linearization_state_space.md)
+	// Yaw rate is still treated as a measured/exogenous quantity in f_pos(.). Heading psi, however,
+	// is propagated along the horizon from the planned velocity (see below) instead of being frozen
+	// at the measured pose[14]: a non-holonomic vehicle's heading follows its velocity, so holding
+	// psi fixed while the holonomic chi-plan moves sideways made the tire model see that lateral
+	// motion as sideslip and demand ~2*atan(vy/vx_reg) of steering, saturating delta_f.
 	float psi = pose[14];
 	float dpsi = pose[17];
+
+	// Below this planned speed (m/s) the velocity direction is too noisy to define a heading, so the
+	// previous horizon step's heading (initially the measured one) is carried forward.
+	const float psi_from_velocity_min_speed = 0.05;
+
+	// Wheelbase: the heading can only change as fast as a kinematic bicycle allows,
+	// |dpsi/dt| <= |v|*tan(delta_f_max)/L. Snapping psi straight onto the planned velocity direction
+	// (e.g. -0.34 -> -1.04 rad in one 0.1s step) made the control law demand steering far past lock.
+	const float wheelbase = quadrotor.dist_cg_to_front_axle + quadrotor.dist_cg_to_rear_axle;
+
+	// The rate-limiter and the resulting steering use steer_margin*delta_f_max, not delta_f_max itself:
+	// with the full limit, a saturated heading change gives delta = atan(tan(delta_f_max)*|v|/vx) >=
+	// delta_f_max (vx <= |v|), so every plan whose initial direction was more than ~4.7 deg off the
+	// heading (from rest) was rejected by g_barrier at delta = 0.50003 > 0.50.
+	const float steer_margin = 0.95f;
+	const float delta_lim = steer_margin*quadrotor.delta_f_max;
 
 	// Iterate over the number of time steps
 	for (unsigned short int i = 0; i < mpc_params.T; i++)
 	{
 
-		// Target linear accelerations dictated by the controllable tilde-A/tilde-B state-space (Sec. 4)
-		chi_dot_k.col(i) = quadrotor.eig_A*chi->col(i) + quadrotor.eig_B*(*lambda).col(i);
-		accel_target_k(0,i) = chi_dot_k(2,i); // xddot_lin
-		accel_target_k(1,i) = chi_dot_k(3,i); // yddot_lin
+		// Target linear accelerations. eig_A/eig_B are the DISCRETE-time double-integrator matrices,
+		// so eig_A*chi + eig_B*lambda is the next-step state (its velocity rows are next-step
+		// velocities, not accelerations). For the double integrator the virtual control lambda is
+		// itself the inertial acceleration [xddot, yddot].
+		accel_target_k(0,i) = (*lambda)(0,i); // xddot_lin
+		accel_target_k(1,i) = (*lambda)(1,i); // yddot_lin
 
-		// Body-frame velocity components (Sec. 2): [vx; vy] = R^{-1}(psi) [xdot; ydot]
 		float xdot = (*chi)(2,i);
 		float ydot = (*chi)(3,i);
+
+		// Predicted heading at this horizon step: align with the planned velocity. If that velocity
+		// points behind the current heading estimate, the vehicle is reversing, so keep the body
+		// axis and flip the direction (vx < 0) rather than spinning the heading by pi.
+		const float psi_prev = psi;
+		bool heading_rate_saturated = false;
+		if (sqrt(xdot*xdot + ydot*ydot) > psi_from_velocity_min_speed)
+		{
+			float psi_vel = atan2(ydot, xdot);
+			if (cos(psi_vel - psi) < 0.0)
+			{
+				psi_vel = atan2(-ydot, -xdot);
+			}
+			const float dpsi_max = sqrt(xdot*xdot + ydot*ydot)*tan(delta_lim)/wheelbase*mpc_params.delta_t;
+			const float dpsi_des = atan2(sin(psi_vel - psi), cos(psi_vel - psi));
+			heading_rate_saturated = fabs(dpsi_des) > dpsi_max;
+			psi += max(-dpsi_max, min(dpsi_des, dpsi_max));
+		}
+
+		// Body-frame velocity components (Sec. 2): [vx; vy] = R^{-1}(psi) [xdot; ydot]
 		float vx =  xdot*cos(psi) + ydot*sin(psi);
 		float vy = -xdot*sin(psi) + ydot*cos(psi);
 
@@ -122,6 +161,24 @@ bool F_MPC_UNCUT::compute_force_steering_for_lambda_k_and_g_barrier(Eigen::Matri
 		// Solve the feedback-linearized control law: [F_x; delta_f] = G_pos^{-1}(psi) (accel_target - f_pos)
 		u_k.col(i) = G_inv_k*(accel_target_k.col(i) - f_pos_k);
 
+		// Low speed: the tire-slip model (placeholder cornering stiffness, vx regularized to
+		// vx_regularization_eps) turns any lateral velocity into huge slip-compensation steering
+		// (~1 rad). Below ~1 m/s use the kinematic bicycle instead, delta = atan(L*dpsi/dt / vx),
+		// with the rate-limited heading change of this step; blend over 0.7..1.0 m/s.
+		{
+			const float dpsi_step = atan2(sin(psi - psi_prev), cos(psi - psi_prev));
+			const float vx_den = (vx >= 0.0f ? 1.0f : -1.0f) * max(fabs(vx), 0.05f);
+			float delta_kin = atan(wheelbase*(dpsi_step/mpc_params.delta_t)/vx_den);
+			// A saturated heading change is, by construction, a turn at steering lock (delta_lim)
+			if (heading_rate_saturated)
+			{
+				delta_kin = (delta_kin >= 0.0f ? 1.0f : -1.0f)*delta_lim;
+			}
+			delta_kin = max(-delta_lim, min(delta_kin, delta_lim));
+			const float w_dyn = max(0.0f, min(1.0f, (fabs(vx) - 0.7f)/0.3f));
+			u_k(1,i) = w_dyn*u_k(1,i) + (1.0f - w_dyn)*delta_kin;
+		}
+
 		// Repurpose the previously-unused v_k member (already sized 2 x T, never written to
 		// anywhere else in the codebase) to carry the genuine physical [vx; delta_f] pair per
 		// horizon step, since F_x (Newtons) is not an actuatable input on this vehicle -- only
@@ -129,10 +186,30 @@ bool F_MPC_UNCUT::compute_force_steering_for_lambda_k_and_g_barrier(Eigen::Matri
 		v_k(0,i) = vx;        // body-frame forward speed, m/s
 		v_k(1,i) = u_k(1,i);  // delta_f, rad
 
-		g_barrier(i,0) = (quadrotor.Fx_max*quadrotor.Fx_max - u_k(0,i)*u_k(0,i)) * (quadrotor.delta_f_max*quadrotor.delta_f_max - u_k(1,i)*u_k(1,i));
+		// Check each bound separately: the product of the two factors is also positive when BOTH
+		// are violated (e.g. Fx=-175 N with delta_f=-0.82 rad was accepted and published).
+		const float fx_factor = quadrotor.Fx_max*quadrotor.Fx_max - u_k(0,i)*u_k(0,i);
+		const float df_factor = quadrotor.delta_f_max*quadrotor.delta_f_max - u_k(1,i)*u_k(1,i);
+		g_barrier(i,0) = fx_factor * df_factor;
 
-		if (g_barrier(i,0) <= 0)
+		if (fx_factor <= 0 || df_factor <= 0)
 		{
+			// Diagnostic: which factor (Fx or delta_f) actually exceeded its bound, and by how
+			// much, plus the inputs that produced it -- to find the exact values driving the
+			// "Plan #N failed at 1 segment" pattern without needing live stdout access.
+			{
+				std::string diagMsg = "G_BARRIER_DIAG step=" + to_string(i)
+					+ " Fx=" + to_string(u_k(0,i)) + " Fx_max=" + to_string(quadrotor.Fx_max)
+					+ " delta_f=" + to_string(u_k(1,i)) + " delta_f_max=" + to_string(quadrotor.delta_f_max)
+					+ " accel_target=(" + to_string(accel_target_k(0,i)) + "," + to_string(accel_target_k(1,i)) + ")"
+					+ " f_pos=(" + to_string(f_pos_k(0,0)) + "," + to_string(f_pos_k(1,0)) + ")"
+					+ " psi=" + to_string(psi) + " dpsi=" + to_string(dpsi)
+					+ " vx=" + to_string(xdot*cos(psi) + ydot*sin(psi))
+					+ " vy=" + to_string(-xdot*sin(psi) + ydot*cos(psi));
+				cout << diagMsg << endl;
+				log_f_mpc.writeToLog(diagMsg);
+			}
+
 			g_barrier = Eigen::MatrixXf::Ones(mpc_params.T,1);
 			return true;
 		}

@@ -17,13 +17,13 @@
 0.13
 //////////////////////////////////////////////
 // P_Cf: front tire cornering stiffness (N/rad) -- placeholder value for a small RC car
-25.0
+25
 //////////////////////////////////////////////
 // P_Cr: rear tire cornering stiffness (N/rad) -- placeholder value for a small RC car
-25.0
+25
 //////////////////////////////////////////////
 // Regularization epsilon for longitudinal velocity in the tire slip-angle computation (m/s)
-0.5
+1.0
 //////////////////////////////////////////////
 //Number of State Elements: chi = [x, y, xdot, ydot] (see ugv_feedback_linearization_state_space.md)
 4
@@ -31,17 +31,18 @@
 //Number of Control Inputs: u = [F_x, delta_f] (longitudinal force, front steering angle)
 2
 //////////////////////////////////////////////
-//A Matrix (n x n) -- discrete-time (ZOH, delta_t = 0.1s), controllable canonical form: one stable double-integrator per axis (x, y); placeholder values
-0.97455582 0 0.07791253 0
-0 0.97455582 0 0.07791253
--0.46747519 0 0.58499316 0
-0 -0.46747519 0 0.58499316
+//A Matrix (n x n) -- discrete-time (ZOH, delta_t = 0.1s): pure double integrator per axis (x, y), state [x, y, xdot, ydot]
+//Previous values (0.97455582/0.07791253/-0.46747519/0.58499316) contained position feedback that pulled the plan toward the odom origin
+1 0 0.1 0
+0 1 0 0.1
+0 0 1 0
+0 0 0 1
 //////////////////////////////////////////////
-//B Matrix (n x m) -- discrete-time (ZOH, delta_t = 0.1s), matches the A matrix above; placeholder values
-0.0042407 0
-0 0.0042407
-0.07791253 0
-0 0.07791253
+//B Matrix (n x m) -- discrete-time (ZOH, delta_t = 0.1s), matches the A matrix above: [dt^2/2; dt] per axis
+0.005 0
+0 0.005
+0.1 0
+0 0.1
 //////////////////////////////////////////////
 // Noise (w_bar) in system dynamics source.
 // (0) constant (next entry) (1) perlin noise generation.
@@ -58,17 +59,20 @@
 //supply more longitudinal force or steering angle than some amount"
 4
 //////////////////////////////////////////////
-//Hard Control Constraint Matrix: see F_u in Boyd eqn. 3 -- rows bound [F_x, delta_f] from above/below
+//Hard Control Constraint Matrix: see F_u in Boyd eqn. 3 -- rows bound the virtual control
+//lambda = [xddot, yddot] (inertial accelerations, m/s^2) from above/below (NOT F_x/delta_f)
 1  0
 0  1
 -1 0
 0  -1
 //////////////////////////////////////////////
-//Hard Control Bounds Vector: see f_u in Boyd eqn. 3 -- placeholder RC-car-like limits: F_x_max = 30 N, delta_f_max = 0.5 rad
-30
-30
-30
-30
+//Hard Control Bounds Vector: see f_u in Boyd eqn. 3 -- acceleration limits on lambda (m/s^2).
+//Was 30: with mass 4.5 kg that allowed F_x up to 135 N > F_x_max (100 N), so almost every plan
+//failed the g_barrier check. 4 m/s^2 keeps F_x <= 18 N and is realistic for this RC car.
+1.5
+1.5
+1.5
+1.5
 //////////////////////////////////////////////
 //Number of Soft Control Constraints
 //Note: soft constraints should represent desired behaviors of the system, e.g. "it should be
@@ -81,17 +85,17 @@
 -1	0
 0	-1
 //////////////////////////////////////////////
-//Soft Control Bounds Vector -- placeholder values, tighter than the hard bounds above
-24
-24
-24
-24
+//Soft Control Bounds Vector -- acceleration (m/s^2) the solver is reluctant to exceed; tighter than the hard bounds above
+3
+3
+3
+3
 //////////////////////////////////////////////
 // F_x_max: maximum longitudinal force (N), used in the feedback-linearized control law's barrier constraint -- matches the hard control bound above
-30
+100
 //////////////////////////////////////////////
 // delta_f_max: maximum front steering angle (rad), used in the feedback-linearized control law's barrier constraint -- matches the hard control bound above
-2.0
+0.9
 //////////////////////////////////////////////
 // boundary condition slack: bc_epsilon
 0.05
@@ -102,7 +106,7 @@
 0
 //////////////////////////////////////////////
 // goal tolerance
-0.25
+0.3
 //////////////////////////////////////////////
 // Half of camera horizontal FOV (degrees) -- used by goal_generation to gate whether a goal is
 // within the vehicle's forward field of view. ZED2i wide-FOV mode horizontal FOV is ~110 deg
