@@ -14,15 +14,15 @@
 0   0   0  200
 //////////////////////////////////////////////
 // R_r,f: (n x n) -- placeholder quadratic weights on final [x, y, xdot, ydot] tracking error
-40000  0    0    0
-0    40000  0    0
-0    0    400    0
-0    0    0    40
+400  0    0    0
+0    400  0    0
+0    0    4    0
+0    0    0    4
 //////////////////////////////////////////////
 // R_{\lambda} (m x m) -- quadratic weights on virtual control (acceleration) [lambda_x, lambda_y]
 // Was 100 (too sluggish), then 5 (solver sat on the acceleration limit); 20 is a middle ground.
-50  0
-0  50
+150  0
+0  150
 //////////////////////////////////////////////
 // tilde_R_{r,\lambda} (n x m)
 0 0
@@ -85,7 +85,7 @@
 //////////////////////////////////////////////
 //gamma: see Richards section 3.3 'Implementation' step 4.b
 // Kept at 5: with the corrected soft-constraint Hessian, 5 settled to a lower residual (~0.16) than 2 (~15, noisier).
-5
+1.5
 //////////////////////////////////////////////
 // Weighting on waypoint \mu_{10} and obstacle \mu_{11} following in the objective function.
 // See Equation 9 of Marshall et al. (1 >= \mu_{10} > 0, \mu_{11} >= 0).
@@ -111,10 +111,10 @@
 0.3
 //////////////////////////////////////////////
 // mu_18: cruise speed when clear of obstacles (m/s)
-0.5
+0.4
 //////////////////////////////////////////////
 // mu_19: absolute cap on the desired speed (m/s)
-0.7
+0.8
 //////////////////////////////////////////////
 // discount_form: 0: linear, 1: exponential, 2: hyperbolic
 0
@@ -136,12 +136,14 @@
 //////////////////////////////////////////////
 // a_brake: deceleration (m/s^2) used to ramp the velocity reference to zero at the final goal
 // (v_ref <= sqrt(2*a_brake*distance_to_final_goal))
-1.0
+// Was 1.0: at the 0.5 m/s cruise speed that only starts slowing ~0.12 m from the goal, far less than this
+// car can stop in. 0.3 starts the ramp ~0.4 m out.
+0.3
 //////////////////////////////////////////////
 // stride_length_m: path stride (L'Afflitto Sec. 3.4.6-3.4.7) as a path length (m). Each segment
 // aims at the waypoint this far along the path past the previous segment's goal; the waypoints in
 // between are not traversed, only approximated by the cost. ~ cruise speed * T * delta_t.
-1.0
+1.5
 //////////////////////////////////////////////
 // end_direction_blend: paper mu_18 (Eq. 3.47b), in [0,1]. Direction of the end-of-segment velocity at
 // the stride waypoint: 1 = incoming path direction, 0 = outgoing path direction (less aggressive at

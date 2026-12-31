@@ -131,8 +131,24 @@ def _make_run_log_dir():
     except OSError as e:  # convenience link only -- never block a launch over it
         print(f"[bridge_nodes.launch.py] could not update {latest}: {e}")
 
+    # constraint_generation opens its Ellipsoid / Close_Point / RASP logs at the relative path
+    # "Diagnostic_Logs/..." from its cwd (constraint_generation/build/), which doesn't exist, so
+    # they silently never got written. Point that path at this run's folder (no code change).
+    cg_logs = os.path.join(_STACK_SRC, 'constraint_generation', 'build', 'Diagnostic_Logs')
+    try:
+        if os.path.islink(cg_logs):
+            os.remove(cg_logs)
+        if not os.path.exists(cg_logs):
+            os.symlink(run_dir, cg_logs)
+        else:
+            print(f"[bridge_nodes.launch.py] {cg_logs} is a real directory; leaving it as is")
+    except OSError as e:
+        print(f"[bridge_nodes.launch.py] could not link {cg_logs}: {e}")
+
     print(f"[bridge_nodes.launch.py] Diagnostic logs for this run: {run_dir}")
     return run_id, run_dir
+
+_CHRONO_ROOT = os.environ.get('CHRONO_ROOT', '/home/chrono/chrono-dev')
 
 
 def generate_launch_description():
@@ -151,13 +167,39 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='true'),
 
+        # Point cloud topic octomap_server consumes (default: the ZED wrapper's). For the Chrono
+        # demo_ROS_artcar_depth simulation pass cloud_topic:=/pointcloud.
+        DeclareLaunchArgument('cloud_topic', default_value='/zed/zed_node/point_cloud/cloud_registered'),
+
+        # Chrono simulation only (demo_ROS_artcar_depth): the demo's tf tree is rooted at "world"
+        # (world -> artcar_chassis -> depth_camera), while this stack's config uses "odom". This
+        # publishes an identity odom -> world static transform so the two line up without touching
+        # octomap_params.yaml or octomap.rviz. The car starts at the world origin, so odom == world.
+        DeclareLaunchArgument('chrono_sim', default_value='false'),
+        # Chrono sim only: snow:=true drives on deformable snow instead of rigid ground.
+        DeclareLaunchArgument('snow', default_value='false', choices=['true', 'false']),
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='odom_to_chrono_world',
+            arguments=['--frame-id', 'odom', '--child-frame-id', 'world'],
+            parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time')}],
+            condition=IfCondition(LaunchConfiguration('chrono_sim')),
+        ),
+        # Chrono sim only: converts the demo's /odom/pose + /odom/twist into nav_msgs/Odometry on
+        # /odom, and /drive (AckermannDriveStamped) into /input/driver_inputs (DriverInputs). See
+        # sim/chrono_sim_adapters.py. Plain `python3 <script>`, like the plotters at the bottom.
+        ExecuteProcess(
+            cmd=['python3', _PACKAGE_ROOT + '/sim/chrono_sim_adapters.py', '--ros-args',
+                 '-p', ['use_sim_time:=', LaunchConfiguration('use_sim_time')]],
+            name='chrono_sim_adapters',
+            output='screen',
+            additional_env=run_env,
+            condition=IfCondition(LaunchConfiguration('chrono_sim')),
+        ),
+
         # When true, bypasses the autonomous goal_generation binary and instead drives
-        # path_planner from a goal clicked directly in RViz ("2D Goal Pose" tool, already
-        # configured in config/octomap.rviz to publish PoseStamped on /goal_pose). See
-        # src/perception/rviz_goal_to_ugv_goal_node.cpp for how that gets turned into the same
-        # /ugv/goal PointStamped goal_generation_bridge would otherwise produce. path_planner
-        # simply idles until a goal is clicked, since path_planner_bridge's own receive loop
-        # already blocks waiting for the first /ugv/goal message.
+        # path_planner from a goal clicked directly in RViz ("2D Goal Pose" tool) 
         DeclareLaunchArgument('manual_goal', default_value='false'),
 
         # Which path planner produces /ugv/path:
@@ -189,7 +231,7 @@ def generate_launch_description():
             parameters=[_OCTOMAP_PARAMS, {'use_sim_time': LaunchConfiguration('use_sim_time')}],
             remappings=[
                 # MUST match whatever topic the camera driver publishes its point cloud on.
-                ('cloud_in', '/zed/zed_node/point_cloud/cloud_registered'),
+                ('cloud_in', LaunchConfiguration('cloud_topic')),
             ],
         ),
         Node(
@@ -244,18 +286,11 @@ def generate_launch_description():
                 'control_sequence_topic': '/ugv/control_sequence',
                 'drive_topic': '/drive',
                 'max_speed_mps': 0.65,
-                'min_steering_angle_rad': -0.26,
-                'max_steering_angle_rad': 0.31,
-                # fmpc_uncut re-sends the control sequence continuously (~8-10 Hz), so 0.5s only
-                # trips when the planner has died -- the car then safe-stops instead of coasting on
-                # its last command.
+                'min_steering_angle_rad': -0.43,
+                'max_steering_angle_rad': 0.43,
                 'command_stale_timeout_sec': 0.5,
                 'publish_rate_hz': 20.0,
-                # Horizon step of segment 0 to command (0 = x_1, only one 0.1s accel step from the
-                # measured speed; 2-3 commands the speed the MPC plan actually ramps up to).
                 'command_step_index': 0,
-                # Play the plan over time from command_step_index: one step per plan_dt (the MPC's
-                # delta_t) across plan_horizon_steps (T) per segment, instead of holding a single step.
                 'plan_dt': 0.1,
                 'plan_horizon_steps': 10,
             }],
@@ -294,15 +329,10 @@ def generate_launch_description():
             executable='husky_astar',
             name='husky_astar',
             output='screen',
-            # fmpc_uncut walks /ugv/path toward higher indices, so it must be start -> goal.
-            # kappa_b > 0 enables the obstacle-clearance cost (0 = plain A*, must stay < 1).
-            # wall_dist is the preferred clearance in map cells (0.2 m each, values < 3 have no
-            # effect). With wall_dist=3 the cheapest cells sit right next to walls, so it is
-            # raised to 6 (~1.2 m): the cheap band is then ~4-8 cells from obstacles.
             parameters=[{
                 'path_order': 'start_first',
-                'kappa_b': 0.7,
-                'wall_dist': 2.0,
+                'kappa_b': 0.9,
+                'wall_dist': 6.0,
             }],
             condition=LaunchConfigurationEquals('planner', 'husky_astar'),
         ),
@@ -317,18 +347,21 @@ def generate_launch_description():
             executable='constraint_generation_bridge',
             name='constraint_generation_bridge',
             output='screen',
-            # constraint_generation (below) has an occasional, not-yet-root-caused crash shortly
-            # after startup (timing-sensitive -- disappears when traced under gdb, so the timing
-            # of a live fix isn't available). When it dies, this bridge's write to the now-closed
-            # socket raises SIGPIPE and kills it too. Respawn both rather than require a full
-            # stack relaunch; the delay gives the respawned pair's sockets room to reconnect
-            # cleanly instead of racing each other again immediately.
             respawn=True,
             respawn_delay=2.0,
         ),
 
         # --- Legacy planner binaries, each run with cwd set to its own build/ directory so
         # its relative "Parameter_Files/..." reads resolve correctly. ---
+        ExecuteProcess(
+            cmd=[_CHRONO_ROOT + '/build/bin/demo_ROS_artcar_depth',
+                 ['--snow=', LaunchConfiguration('snow')]],
+            cwd=_CHRONO_ROOT + '/build/bin',
+            name='Sim_Chrono',
+            output='screen',
+            additional_env=run_env,
+            condition=IfCondition(LaunchConfiguration('chrono_sim')),
+        ),
         ExecuteProcess(
             cmd=[_STACK_SRC + '/goal_generation/build/goal_generation'],
             cwd=_STACK_SRC + '/goal_generation/build',
