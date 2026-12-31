@@ -49,6 +49,9 @@
 #include "chrono/assets/ChVisualShapeSphere.h"
 #include "chrono/assets/ChVisualShapeCylinder.h"
 #include "chrono/assets/ChVisualShapeBox.h"
+#include "chrono/assets/ChVisualShapeTriangleMesh.h"
+#include "chrono/collision/ChCollisionShapeTriangleMesh.h"
+#include "chrono/geometry/ChTriangleMeshConnected.h"
 
 #include "chrono_ros/ChROSManager.h"
 #include "chrono_ros/ChROSHandler.h"
@@ -97,6 +100,57 @@ using namespace chrono::ros;
 using namespace chrono::vehicle;
 using namespace chrono::vehicle::artcar;
 using namespace chrono::sensor;
+
+// =============================================================================
+// A smooth, round hill (raised cosine) that the car can drive over, on rigid ground only. It is well inside the
+// planner's map and clear of the box obstacles. The depth point cloud treats its surface as ground (see below), so the
+// planner does not see it as an obstacle.
+// =============================================================================
+
+const double hill_x = 10.0;      // center [m]
+const double hill_y = 2.0;       // center [m]
+const double hill_radius = 1.5;  // [m]
+const double hill_height = 0.2;  // [m], steepest slope = pi * height / (2 * radius), about 12 degrees
+bool use_hill = true;            // switched off on snow
+
+// Height of the ground surface at (x, y)
+double GroundHeight(double x, double y) {
+    const double r = std::hypot(x - hill_x, y - hill_y);
+    if (!use_hill || r >= hill_radius)
+        return 0;
+    return 0.5 * hill_height * (1 + std::cos(CH_PI * r / hill_radius));
+}
+
+// Triangle mesh of the hill (world coordinates), as rings of vertices around the summit
+std::shared_ptr<ChTriangleMeshConnected> MakeHillMesh() {
+    const int rings = 24;
+    const int sectors = 72;
+    auto mesh = chrono_types::make_shared<ChTriangleMeshConnected>();
+    auto& vertices = mesh->GetCoordsVertices();
+    auto& faces = mesh->GetIndicesVertexes();
+
+    vertices.push_back(ChVector3d(hill_x, hill_y, hill_height));
+    for (int i = 1; i <= rings; i++) {
+        const double r = hill_radius * i / rings;
+        const double z = 0.5 * hill_height * (1 + std::cos(CH_PI * r / hill_radius));
+        for (int j = 0; j < sectors; j++) {
+            const double a = CH_2PI * j / sectors;
+            vertices.push_back(ChVector3d(hill_x + r * std::cos(a), hill_y + r * std::sin(a), z));
+        }
+    }
+
+    // Counter-clockwise seen from above, so that the normals point up
+    auto index = [](int ring, int j) { return 1 + (ring - 1) * sectors + j % sectors; };
+    for (int j = 0; j < sectors; j++)
+        faces.push_back(ChVector3i(0, index(1, j), index(1, j + 1)));
+    for (int i = 1; i < rings; i++) {
+        for (int j = 0; j < sectors; j++) {
+            faces.push_back(ChVector3i(index(i, j), index(i + 1, j), index(i + 1, j + 1)));
+            faces.push_back(ChVector3i(index(i, j), index(i + 1, j + 1), index(i, j + 1)));
+        }
+    }
+    return mesh;
+}
 
 // =============================================================================
 // Depth image -> point cloud handler.
@@ -173,7 +227,8 @@ class ChROSDepthPointCloudHandler : public ChROSHandler {
             if (!std::isfinite(d) || d <= 0.0f || d >= max_depth)
                 continue;
             ChVector3d point(d * m_rays[3 * i + 0], d * m_rays[3 * i + 1], d * m_rays[3 * i + 2]);
-            if (pose.second.TransformPointLocalToParent(point).z() < ground_cutoff)
+            const ChVector3d in_world = pose.second.TransformPointLocalToParent(point);
+            if (in_world.z() < GroundHeight(in_world.x(), in_world.y()) + ground_cutoff)
                 continue;
             out[0] = d * m_rays[3 * i + 0];  // x: forward
             out[1] = d * m_rays[3 * i + 1];  // y: left
@@ -1110,6 +1165,27 @@ int main(int argc, char* argv[]) {
         terrain = std::move(rigid);
     }
     world->SetName("world");
+
+    // The hill is added to the ground body (not as a body of its own), so that earlier recordings still replay
+    use_hill = !use_snow;
+    if (use_hill) {
+        auto hill_mat = chrono_types::make_shared<ChContactMaterialNSC>();
+        hill_mat->SetFriction(ground_friction);
+        hill_mat->SetRestitution(0.01f);
+        auto mesh = MakeHillMesh();
+        const ChFrame<> frame = ChFrame<>(world->GetPos(), world->GetRot()).GetInverse();  // mesh is in world coords
+
+        auto visual = chrono_types::make_shared<ChVisualShapeTriangleMesh>();
+        visual->SetMesh(mesh);
+        visual->SetMutable(false);
+        visual->SetColor(ChColor(0.45f, 0.6f, 0.3f));
+        world->AddVisualShape(visual, frame);
+
+        world->AddCollisionShape(
+            chrono_types::make_shared<ChCollisionShapeTriangleMesh>(hill_mat, mesh, true, false, 0.002), frame);
+        sys->GetCollisionSystem()->UnbindItem(world);
+        sys->GetCollisionSystem()->BindItem(world);
+    }
 
     // A few obstacles so the depth image has something to see. They are fixed, collidable boxes: the first one is
     // directly ahead of the car so that driving straight ahead hits it, the others alternate left/right.
