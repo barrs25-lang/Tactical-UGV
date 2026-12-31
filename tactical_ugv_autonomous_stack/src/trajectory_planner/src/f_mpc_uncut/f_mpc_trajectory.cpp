@@ -60,9 +60,6 @@ void F_MPC_UNCUT::quit_handler( int sig )
 		int writeStatus = log_f_mpc.writeToLog(message);		
 		printf("\n");
 		fflush(stdout);
-		// Previously blocked on cin.ignore() ("PRESS ENTER TO CONTINUE") while the comm thread kept
-		// re-sending the last control sequence, so /drive never went stale and the vehicle was held
-		// on a frozen command. Exit at once and non-zero so the watchdog safe-stops the car.
 		_exit(1);
 
 	} // if (sig == SIGSEGV)
@@ -481,7 +478,7 @@ void F_MPC_UNCUT::start()
 
 	while(!time_to_exit)
 	{
-
+		usleep(100000);
 	}
 
 }
@@ -570,12 +567,7 @@ void F_MPC_UNCUT::find_new_waypoint(Eigen::MatrixXf* goal, float* xdiff, float* 
 	quad_dir(2) = 0.0;
 
 	// Skip leading waypoints that are close to AND behind the vehicle. The path's first waypoint
-	// is the centre of the vehicle's own grid cell, which can be up to half a cell behind it;
-	// without this the goal search (and its obstacle/ray-trace step-backs below) can settle on
-	// that point and make the MPC plan a reverse move, which control_sequence_to_ackermann clamps
-	// to zero speed. Only waypoints within goal_tolerance + 2 cells are skipped, so a path that
-	// genuinely leads back behind the vehicle (goal behind it) is still followed. first_ahead is
-	// also the floor for the step-backs below.
+	// is the centre of the vehicle's own grid cell, which can be up to half a cell behind it; Thus, this check ensures the vehicle doesn't request a goal that requires it to reverse. There is also a small buffer of 2 voxels (0.4 m) to avoid the vehicle getting stuck on a waypoint that is just barely behind it.
 	{
 		const float behind_skip_radius = mpc_params.goal_tolerance + 0.4;
 		const float hx = cos(pose[14]);
@@ -602,8 +594,7 @@ void F_MPC_UNCUT::find_new_waypoint(Eigen::MatrixXf* goal, float* xdiff, float* 
 	norm_diff = sqrt((*xdiff)*(*xdiff) + (*ydiff)*(*ydiff) + (*zdiff)*(*zdiff));
 
 	// Path stride (L'Afflitto Sec. 3.4.6-3.4.7): the segment-0 goal is the first waypoint at least
-	// stride_length_m of PATH LENGTH past the first waypoint ahead of the vehicle (previously: the first
-	// waypoint more than goal_tolerance away in a straight line).
+	// stride_length_m of PATH LENGTH past the first waypoint ahead of the vehicle 
 	float stride_arc = 0.0;
 	// Search for the first point of the a* output that's one stride away from the current position
 	// Also, find the closest point of the A* output that is in the UAV's direction of motion
@@ -1162,6 +1153,9 @@ void F_MPC_UNCUT::trajectory_planner_thread()
 						break;
 					}	
 					
+					pthread_mutex_unlock(&pose_lock);
+					usleep(1000);
+					pthread_mutex_lock(&pose_lock);
 					update_quadrotor_pose();
 					pauseTime = pauseTime_end - pauseTime_start; 
 

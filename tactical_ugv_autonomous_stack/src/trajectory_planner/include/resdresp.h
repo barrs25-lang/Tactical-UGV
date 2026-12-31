@@ -10,6 +10,6 @@
 *	Return
 *		float containing sum of squares of norms of residuals
 */
-float resdresp(struct Matrix_Set BoMT);
+float resdresp(const struct Matrix_Set& BoMT);
 
 #endif

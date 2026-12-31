@@ -257,6 +257,12 @@ bool CONSTRAINT::init_constraint_generator(struct System* quad)
 	do { ss.clear(); getline(file, file_line); ss.str(file_line); } while (file_line.at(0) == '/' && file_line.at(1) == '/');
 	ss >> _bar_v;
 
+	do { ss.clear(); getline(file, file_line); ss.str(file_line); } while (file_line.at(0) == '/' && file_line.at(1) == '/');
+	ss >> _vehicle_clearance;
+
+	do { ss.clear(); getline(file, file_line); ss.str(file_line); } while (file_line.at(0) == '/' && file_line.at(1) == '/');
+	ss >> _min_gap;
+
 	//close the parameter file
 	file.close();
 
@@ -327,6 +333,7 @@ bool CONSTRAINT::init_constraint_generator(struct System* quad)
 		const char* env_log_dir = std::getenv("UGV_LOG_DIR");
 		const std::string log_dir = (env_log_dir && *env_log_dir) ? env_log_dir : "../../Diagnostic_Logs";
 		log3.open(log_dir + "/Dgnstc_COLLISION_AVOIDANCE_Log.txt");
+		log4.open(log_dir + "/Dgnstc_CONSTRAINT_EFFICACY_Log.csv", std::ios::out | std::ios::app);
 
 	} // if (log3.is_open() != 1)
 
@@ -519,7 +526,7 @@ void CONSTRAINT::collision_avoidance_thread(struct System* quad)
 		auto stage_t1 = std::chrono::high_resolution_clock::now();
 
 		// Run SDPA to find the parent ellipsoid, and find centers for child ellipsoids
-		determineCenters(quad);
+		const bool parent_pd = determineCenters(quad);
 		auto stage_t2 = std::chrono::high_resolution_clock::now();
 
 		// Run SDPA to find child ellipsoids
@@ -547,6 +554,26 @@ void CONSTRAINT::collision_avoidance_thread(struct System* quad)
 				 << " setup=" << d_setup.count() << " determineCenters=" << d_centers.count()
 				 << " quadraticDiscrimination=" << d_quad.count() << " closePoints=" << d_close.count()
 				 << " fastApproximateConvexHull=" << d_hull.count() << " total=" << d_total.count() << std::endl;
+
+			if (log4.is_open() && MIN_DIST_Vars.rows() >= 7)
+			{
+				const long long epoch_us = std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::system_clock::now().time_since_epoch()).count();
+				log4 << "run=" << (runcount+1) << ",epoch_us=" << epoch_us
+					 << ",pd=" << (parent_pd ? 1 : 0)
+					 << ",x0=" << x0(0) << "," << x0(1) << "," << x0(2)
+					 << ",v0=" << v0(0) << "," << v0(1) << "," << v0(2)
+					 << ",P=" << MIN_DIST_Vars(0,0) << "," << MIN_DIST_Vars(1,0) << "," << MIN_DIST_Vars(2,0) << ","
+					 << MIN_DIST_Vars(3,0) << "," << MIN_DIST_Vars(4,0) << "," << MIN_DIST_Vars(5,0)
+					 << ",k=" << true_k
+					 << ",nrows=" << dummy_ObstaclesFf.rows() << ",rows=";
+				for (int r = 0; r < dummy_ObstaclesFf.rows(); r++)
+				{
+					log4 << (r ? ";" : "") << dummy_ObstaclesFf(r,0) << "," << dummy_ObstaclesFf(r,1) << ","
+						 << dummy_ObstaclesFf(r,2) << "," << dummy_ObstaclesFf(r,3);
+				}
+				log4 << std::endl;
+			}
 		}
 
 		cout << "Runs: " << ++runcount << endl;
@@ -1766,7 +1793,7 @@ void CONSTRAINT::fastApproximateConvexHull()
 			vn2 = vn.cross(vn1);
 			p1 = x0 + vn2 + vn1 + minimalProj_offsets(i)*vn;
 			// cout << "Plane " << i << " point: " << p1.transpose() << endl;
-			dummy_ObstaclesFf(count,3) = vn.dot(p1);
+			dummy_ObstaclesFf(count,3) = std::max(vn.dot(p1) - 0.1f*(std::fabs(vn(0)) + std::fabs(vn(1)) + std::fabs(vn(2))) - _vehicle_clearance, vn.dot(x0) + _min_gap);
 			dummy_ObstaclesFf(count,4) = minimalProj_offsets(i); // 5th col is used for drawing
 
 			// Increment the counter
@@ -2493,9 +2520,9 @@ void CONSTRAINT::flightstack_interface_thread(struct System* quad)
 								map_i[i][j][k] = +map[counter];
 								if (map_i[i][j][k] == 3)
 								{
-									point_cloud.push_back(0.2*k);
-									point_cloud.push_back(0.2*i);
-									point_cloud.push_back(0.2*j);
+									point_cloud.push_back(0.2*k + 0.1);
+									point_cloud.push_back(0.2*i - 0.1);
+									point_cloud.push_back(0.2*j + 0.1);
 									occ++;
 								}
 								counter++;

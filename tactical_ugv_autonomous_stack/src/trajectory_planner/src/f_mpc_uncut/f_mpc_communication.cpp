@@ -358,7 +358,7 @@ void F_MPC_UNCUT::communication_thread()
 				counter = 0;
 
 				// cout << "Receiving the path" << endl;
-				client.sockets[6]->process_receiving(path_recv_buffer,5000*sizeof(char),1);
+				client.sockets[6]->process_receiving_latest(path_recv_buffer,5000*sizeof(char));
 				
 				path_recv_string.clear();
 				path_recv_string.resize(5000);
@@ -515,7 +515,7 @@ void F_MPC_UNCUT::communication_thread()
 								tempcollisionConstraints(i,1) = boost::lexical_cast<float>(constraints_recv[4*i]);
 								// cout << "constraints_recv[" << 4*i+2 << "]: " << constraints_recv[4*i+2] << endl;
 								tempcollisionConstraints(i,2) = boost::lexical_cast<float>(constraints_recv[4*i+2]);
-								tempcollisionConstraints(i,3) = 20+boost::lexical_cast<float>(constraints_recv[4*i+3]);
+								tempcollisionConstraints(i,3) = boost::lexical_cast<float>(constraints_recv[4*i+3]);
 							}
 
 							if (tempcollisionConstraints.norm() != 0)

@@ -21,6 +21,7 @@
 
 #include <sys/ioctl.h>
 
+#include <atomic>
 
 using namespace std;
 using namespace std::complex_literals;
@@ -99,10 +100,8 @@ private:
 	// Stores the pose from the simulator
 	float pose[18], initialPose[18]; // x,y,z,dx,dy,dz,ddx,ddy,ddz,dddx,dddy,dddz,phi,theta,psi,omega1,omega2,omega3
 
-	// Current and previous 3D position [x,y,z], tracked independently of the planar QP state
-	// chi = [x,y,xdot,ydot] (all that F_x/delta_f can directly command). Kept so the existing
-	// 3D obstacle-avoidance/waypoint infrastructure keeps working and z stays available for
-	// future terrain-aware planning.
+	// Current and previous 3D position [x,y,z]
+	// chi = [x,y,xdot,ydot]
 	Eigen::Vector3f current_position;
 	Eigen::Vector3f prev_position;
 
@@ -116,7 +115,7 @@ private:
 	// Nearest obstacle
 	Eigen::MatrixXf r_obs;
 
-	bool firstPassComplete = false;
+	std::atomic<bool> firstPassComplete{false};;
 	
 	// Keeps track if the first planning episode was ever successful
 	bool firstPlanningEpisode = false;

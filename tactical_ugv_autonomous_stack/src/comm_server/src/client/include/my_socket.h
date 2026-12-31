@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
+#include <sys/ioctl.h>
 
 using namespace std;
 
@@ -138,6 +139,23 @@ public:
 		}
 		return ret;
 
+	}
+	
+	int process_receiving_latest(void * recvbuf, int SIZE)
+	{
+		int available = 0;
+		int result = 0;
+
+		while (ioctl(sockfd, FIONREAD, &available) == 0 && available >= SIZE)
+		{
+			if (recv(sockfd, recvbuf, SIZE, MSG_WAITALL) != SIZE)
+			{
+				return -1;
+			}
+			result = SIZE;
+		}
+
+		return result;
 	}
 
 	void End() 

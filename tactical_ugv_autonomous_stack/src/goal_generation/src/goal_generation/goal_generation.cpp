@@ -278,7 +278,7 @@ void GOAL_GENERATION::start_goal_generation(const string& param_file_name)
 	// While loop to ensure the program does not exit prematurely
 	while(!exit_thread)
 	{
-
+		usleep(100000);
 	} // while(1)
 
 	// Join threads

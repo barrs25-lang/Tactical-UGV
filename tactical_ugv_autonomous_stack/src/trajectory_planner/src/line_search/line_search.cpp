@@ -219,5 +219,5 @@ float dichotomous_line_search(F_MPC_UNCUT* fmpc, Eigen::MatrixXf* X, Eigen::Matr
 
 float newton_method_line_search()
 {
-
+return 0.0;
 }

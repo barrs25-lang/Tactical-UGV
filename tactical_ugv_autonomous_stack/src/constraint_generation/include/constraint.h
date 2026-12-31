@@ -71,6 +71,7 @@ public:
 	const int grid_z = 100;
 	const float resolution = 0.2;
 	int _nopts, _nangles, _method, _parameterType, _num_xy_sectors, _num_z_sectors, _bCenters_source, _bCenters_samples;
+	float _vehicle_clearance = 0.35f, _min_gap = 0.03f;
 	float _soft_offset, _x_CNTR, _y_CNTR, _z_CNTR, _epsilon, _bar_v;
 	bool _loggingEnabled, _auto_CNTR, _mapUpdate;
 	string _map_filename, _bound_filename, _initial_center_filename;
@@ -78,7 +79,7 @@ public:
 	double maxIter, epsilonStar, epsilonDash, lambdaStar, omegaStar, betaStar, betaBar, gammaStar;
 	int parameterType;
 	// log for ellipsoid parameters
-	ofstream log, log1, log2, log3;
+	ofstream log, log1, log2, log3, log4;
 
 	pthread_t flightstack_tid, collision_avoidance_tid;
 	pthread_mutex_t initial_lock, map_lock, constraint_lock, ellipsoid_lock, pose_lock;

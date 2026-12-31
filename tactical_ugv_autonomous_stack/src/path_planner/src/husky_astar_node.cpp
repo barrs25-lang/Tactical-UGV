@@ -112,6 +112,8 @@ public:
 		// Keep every Nth cell of the path (Husky used 8 for its visualizer). Start and goal are
 		// always kept. fmpc_uncut expects a dense path, hence 1.
 		this->declare_parameter<int>("decimation", 1);
+		this->declare_parameter<int>("inflation_cells", 2);
+		inflation_cells_ = std::max<int64_t>(0, this->get_parameter("inflation_cells").as_int());
 		this->declare_parameter<std::string>("path_order", "start_first");
 
 		frame_id_ = this->get_parameter("frame_id").as_string();
@@ -209,6 +211,27 @@ private:
 				}
 			}
 		}
+		raw_occupancy_ = occupancy_;
+		if (inflation_cells_ > 0) {
+			const int r = inflation_cells_;
+			for (int i = 1; i < Height - 1; ++i) {
+				for (int k = 1; k < Width - 1; ++k) {
+					if (!raw_occupancy_[static_cast<std::size_t>(i) * Width + k]) {
+						continue;
+					}
+					for (int di = -r; di <= r; ++di) {
+						for (int dk = -r; dk <= r; ++dk) {
+							const int ii = i + di;
+							const int kk = k + dk;
+							if (di * di + dk * dk > r * r || ii < 0 || ii >= Height || kk < 0 || kk >= Width) {
+								continue;
+							}
+							occupancy_[static_cast<std::size_t>(ii) * Width + kk] = 1;
+						}
+					}
+				}
+			}
+		}
 		map_received = true;
 		generatePath();
 	}
@@ -251,7 +274,12 @@ private:
 		for (int i = 0; i < Height; i++) {
 			for (int j = 0; j < Width; j++) {
 				auto & c = plannerworld.searchspace[i][j];
-				c.occupancy = occupancy_[static_cast<std::size_t>(i) * Width + j];
+				const bool near_endpoint =
+					(std::abs(i - start.x) <= inflation_cells_ && std::abs(j - start.y) <= inflation_cells_) ||
+					(std::abs(i - goal.x) <= inflation_cells_ && std::abs(j - goal.y) <= inflation_cells_);
+				c.occupancy = near_endpoint ?
+					raw_occupancy_[static_cast<std::size_t>(i) * Width + j] :
+					occupancy_[static_cast<std::size_t>(i) * Width + j];
 				c.h = 0;
 				c.kappa = 0;
 				c.fscore = 1000000;
@@ -535,6 +563,8 @@ private:
 	bool map_received = false, pose_received = false, goal_received = false;
 	World plannerworld;
 	std::vector<uint8_t> occupancy_;
+	std::vector<uint8_t> raw_occupancy_;
+	int inflation_cells_ = 2;
 	int64_t decimation_ = 1;
 	bool goal_first_ = true;
 	std::string frame_id_;

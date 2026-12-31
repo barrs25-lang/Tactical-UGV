@@ -9,8 +9,7 @@
 // inputs (lambda) produced by the MPC solver onto the physical longitudinal force F_x and front steering
 // angle delta_f the planar bicycle-model vehicle actually needs, per the exact non-linear tire-slip
 // derivation in ugv_feedback_linearization_state_space.md. F_x and delta_f are algebraic functions of
-// the predicted state chi and virtual control lambda at each horizon step, so unlike the quadrotor's
-// thrust chain, no auxiliary integration/rotational-kinematics machinery is required.
+// the predicted state chi and virtual control lambda at each horizon step.
 // End File Decscription ################################################################################
 
 #include <f_mpc_uncut.h>
@@ -20,7 +19,7 @@
 // get_Ginv_pos_k: computes the inverse decoupling matrix G_pos^{-1}(psi) (Sec. 3 of
 // ugv_feedback_linearization_state_space.md) that maps target inertial accelerations minus drift
 // onto the physical control inputs [F_x, delta_f]^T.
-// INPUTS: float representing the heading angle psi, pointer to a matrix representing G_inv (2x2)
+// INPUTS: heading angle psi, pointer to a matrix representing G_inv (2x2)
 // OUTPUTS: none (this function modifies values pointed at by the last argument)
 void F_MPC_UNCUT::get_Ginv_pos_k(float psi, Eigen::MatrixXf* G_inv)
 {
@@ -46,7 +45,7 @@ void F_MPC_UNCUT::get_Ginv_pos_k(float psi, Eigen::MatrixXf* G_inv)
 // get_f_pos_k: computes the non-linear drift vector f_pos(chi, psi, dpsi) (Sec. 3 of
 // ugv_feedback_linearization_state_space.md), using the full arctan tire sideslip formulation with
 // numerical regularization near zero longitudinal velocity.
-// INPUTS: floats representing the heading angle psi, yaw rate dpsi, and body-frame velocities vx, vy,
+// INPUTS: heading angle psi, yaw rate dpsi, and body-frame velocities vx, vy,
 // pointer to a matrix representing f (2x1)
 // OUTPUTS: none (this function modifies values pointed at by the last argument)
 void F_MPC_UNCUT::get_f_pos_k(float psi, float dpsi, float vx, float vy, Eigen::MatrixXf* f)

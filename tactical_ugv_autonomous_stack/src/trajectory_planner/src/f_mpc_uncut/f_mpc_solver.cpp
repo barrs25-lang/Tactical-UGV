@@ -390,6 +390,10 @@ void F_MPC_UNCUT::fmpc_hard_constraints(Eigen::MatrixXf* eig_X, int segment_numb
 	{
 		v_cap = max(v_cap, max(fabs(quadrotor.X0(2)), fabs(quadrotor.X0(3))) + 0.5f);
 	}
+	else
+	{
+		v_cap = max(v_cap, max(fabs(bomt.X_start(2,0)), fabs(bomt.X_start(3,0))) + 0.1f);
+	}
 
 	// If the current segment is the first
 	if (segment_number == 0)
@@ -950,6 +954,24 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 		last_solve_res = res;
 		last_solve_iters = i + 1;
 
+		{
+			std::string iterMsg = "FMPC_ITER_DIAG segment=" + to_string(segment_number)
+				+ " iter=" + to_string(i) + " res=" + to_string(res)
+				+ " res_p=" + to_string(bomt.rp.squaredNorm())
+				+ " res_dx=" + to_string(bomt.rd_tilde_x.squaredNorm())
+				+ " res_du=" + to_string(bomt.rd_tilde_u.squaredNorm());
+			if (i == 0)
+			{
+				iterMsg += " term_TwoQX=" + to_string(bomt.TwoQX.leftCols(mpc_params.T-1).squaredNorm())
+					+ " term_TwoQXf=" + to_string(bomt.TwoQXf.squaredNorm())
+					+ " term_hard=" + to_string((mpc_params.mu_12*quadrotor.eig_Fx_hard.transpose()*bomt.dx).squaredNorm())
+					+ " term_soft=" + to_string((mpc_params.mu_13*quadrotor.eig_Fx_soft.transpose()*bomt.d_tilde_x).squaredNorm())
+					+ " term_Ctnu=" + to_string(bomt.Ctnu_x.squaredNorm())
+					+ " mu_12=" + to_string(mpc_params.mu_12) + " mu_13=" + to_string(mpc_params.mu_13);
+			}
+			log_f_mpc.writeToLog(iterMsg);
+		}
+
 		// Indicate that the first run has begun
 		bomt.initial_run = false;
 
@@ -1236,8 +1258,10 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 				{
 					std::string diagMsg = "FMPC_SOLVE_DIAG reason=residual_inf segment=" + to_string(segment_number)
 						+ " newton_iter=" + to_string(i) + " backtrack_j=" + to_string(j) + " s=" + to_string(s)
-						+ " res_p=" + to_string(bomt.res_p) + " res_dx=" + to_string(bomt.res_dx)
-						+ " res_du=" + to_string(bomt.res_du);
+						+ " res_p=" + to_string(bomt.rp.squaredNorm()) + " res_dx=" + to_string(bomt.rd_tilde_x.squaredNorm())
+						+ " res_du=" + to_string(bomt.rd_tilde_u.squaredNorm())
+						+ " max|X|=" + to_string((*X).cwiseAbs().maxCoeff()) + " max|U|=" + to_string((*U).cwiseAbs().maxCoeff())
+						+ " max|dz_x|=" + to_string(bomt.dz_x.cwiseAbs().maxCoeff()) + " max|nu|=" + to_string(bomt.nu.cwiseAbs().maxCoeff());
 					cout << diagMsg << endl;
 					log_f_mpc.writeToLog(diagMsg);
 				}
@@ -1304,7 +1328,7 @@ bool F_MPC_UNCUT::fmpcsolve(Eigen::MatrixXf* X, Eigen::MatrixXf* U, int segment_
 		}
 		// //move to next step with new rho value
 		mpc_params.mu_12 *= mpc_params.beta;
-		mpc_params.mu_13 *= mpc_params.gamma;
+		mpc_params.mu_13 = min(mpc_params.mu_13*mpc_params.gamma, 150.0f);
 
 	} // for(int i = 0; i < mpc_params.num_iterations; ++i)
 

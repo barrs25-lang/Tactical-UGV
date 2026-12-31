@@ -70,3 +70,5 @@ Parameter_Files/init_bC.txt
 // Ensures that the ball which detects alarming points
 // is not too small.
 2.0
+0.25
+0.03
