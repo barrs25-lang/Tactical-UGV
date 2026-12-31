@@ -1,0 +1,3 @@
+# NVIDIA OptiX installer: each user downloads their own (see README.md)
+NVIDIA-OptiX-SDK-*.sh
+__pycache__/

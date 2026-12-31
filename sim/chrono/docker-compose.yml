@@ -1,0 +1,37 @@
+# See README.md. Run from this folder.
+name: tactical-ugv-sim
+services:
+  sim:
+    image: tactical-ugv-sim:latest
+    container_name: tactical-ugv-sim
+    hostname: tactical-ugv-sim
+    build:
+      context: .
+      network: host
+      args:
+        USER_UID: ${USER_UID:-1000}
+        USER_GID: ${USER_GID:-1000}
+        CUDA_ARCH: ${CUDA_ARCH:-75}
+        NINJA_JOBS: ${NINJA_JOBS:-2}
+    volumes:
+      - ../../:/home/ugv/Tactical-UGV
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      # X authority cookie of the host session, needed for windows on Wayland/Xwayland. Its file name changes at each
+      # login: recreate the container afterwards (docker compose up -d --force-recreate)
+      - ${XAUTHORITY:-/dev/null}:/tmp/.Xauthority:ro
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+      XAUTHORITY: /tmp/.Xauthority
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+    devices:
+      - /dev/dri:/dev/dri
+    shm_size: 2g
+    tty: true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

@@ -1,0 +1,123 @@
+<?xml version="1.0"?>
+<!--
+  ARTcar URDF for RViz2, matching demo_ROS_artcar_depth.
+
+  Dimensions are taken from the Chrono ARTcar model (src/chrono_models/vehicle/artcar):
+    - frame origin   : chassis reference frame (the frame published on /tf as "artcar_chassis")
+    - front axle     : x = +0.1426 m,   rear axle: x = -0.3226 m (wheelbase 0.465 m)
+    - track          : wheel centers at y = +/-0.166 m, z = -0.03725 m
+    - tire           : 0.170 m outer diameter, 0.0855 m wide
+    - chassis plate  : 0.38 x 0.15 x 0.01 m centered at (-0.13, 0, -0.0368)
+
+  The demo publishes these TF frames, so do NOT publish them again:
+    world -> artcar_chassis   (dynamic)
+    artcar_chassis -> depth_camera (static, ChROSTFHandler::AddSensor)
+  Everything below is attached to artcar_chassis with fixed joints (robot_state_publisher publishes them on
+  /tf_static). Wheels and steering are not animated because the demo does not publish joint states.
+  The camera body hangs off "depth_camera_mount" (same pose as depth_camera) to avoid a second parent for the
+  depth_camera frame, which the demo already publishes.
+-->
+<robot name="artcar">
+
+  <material name="body_grey"><color rgba="0.25 0.25 0.28 1"/></material>
+  <material name="tire_black"><color rgba="0.05 0.05 0.05 1"/></material>
+  <material name="rim_silver"><color rgba="0.7 0.7 0.72 1"/></material>
+  <material name="cam_blue"><color rgba="0.1 0.3 0.8 1"/></material>
+
+  <!-- Chassis reference frame (name must match the body name set in the demo) -->
+  <link name="artcar_chassis">
+    <visual>
+      <origin xyz="-0.13 0 -0.0368" rpy="0 0 0"/>
+      <geometry><box size="0.38 0.15 0.01"/></geometry>
+      <material name="body_grey"/>
+    </visual>
+  </link>
+
+  <!-- Wheels: tire (cylinder along y) + rim, fixed to the chassis -->
+
+  <!-- Front left -->
+  <link name="wheel_fl">
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.085" length="0.0855"/></geometry>
+      <material name="tire_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.0515" length="0.0875"/></geometry>
+      <material name="rim_silver"/>
+    </visual>
+  </link>
+  <joint name="wheel_fl_joint" type="fixed">
+    <parent link="artcar_chassis"/><child link="wheel_fl"/>
+    <origin xyz="0.1426 0.166 -0.03725" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Front right -->
+  <link name="wheel_fr">
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.085" length="0.0855"/></geometry>
+      <material name="tire_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.0515" length="0.0875"/></geometry>
+      <material name="rim_silver"/>
+    </visual>
+  </link>
+  <joint name="wheel_fr_joint" type="fixed">
+    <parent link="artcar_chassis"/><child link="wheel_fr"/>
+    <origin xyz="0.1426 -0.166 -0.03725" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Rear left -->
+  <link name="wheel_rl">
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.085" length="0.0855"/></geometry>
+      <material name="tire_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.0515" length="0.0875"/></geometry>
+      <material name="rim_silver"/>
+    </visual>
+  </link>
+  <joint name="wheel_rl_joint" type="fixed">
+    <parent link="artcar_chassis"/><child link="wheel_rl"/>
+    <origin xyz="-0.3226 0.166 -0.03725" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Rear right -->
+  <link name="wheel_rr">
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.085" length="0.0855"/></geometry>
+      <material name="tire_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.0515" length="0.0875"/></geometry>
+      <material name="rim_silver"/>
+    </visual>
+  </link>
+  <joint name="wheel_rr_joint" type="fixed">
+    <parent link="artcar_chassis"/><child link="wheel_rr"/>
+    <origin xyz="-0.3226 -0.166 -0.03725" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Depth camera body, mounted above the front axle (same pose as the "depth_camera" TF frame) -->
+  <link name="depth_camera_mount">
+    <visual>
+      <origin xyz="-0.01 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.03 0.09 0.03"/></geometry>
+      <material name="cam_blue"/>
+    </visual>
+  </link>
+  <joint name="depth_camera_mount_joint" type="fixed">
+    <parent link="artcar_chassis"/><child link="depth_camera_mount"/>
+    <origin xyz="0.1426 0 0.12" rpy="0 0 0"/>
+  </joint>
+
+</robot>

@@ -149,6 +149,8 @@ def _make_run_log_dir():
     return run_id, run_dir
 
 _CHRONO_ROOT = os.environ.get('CHRONO_ROOT', '/home/chrono/chrono-dev')
+# The Chrono sim binary: set by the sim Docker image (sim/chrono/), otherwise the one built in a Chrono tree
+_SIM_BIN = os.environ.get('CHRONO_SIM_BIN', _CHRONO_ROOT + '/build/bin/demo_ROS_artcar_depth')
 
 
 def generate_launch_description():
@@ -354,9 +356,9 @@ def generate_launch_description():
         # --- Legacy planner binaries, each run with cwd set to its own build/ directory so
         # its relative "Parameter_Files/..." reads resolve correctly. ---
         ExecuteProcess(
-            cmd=[_CHRONO_ROOT + '/build/bin/demo_ROS_artcar_depth',
+            cmd=[_SIM_BIN,
                  ['--snow=', LaunchConfiguration('snow')]],
-            cwd=_CHRONO_ROOT + '/build/bin',
+            cwd=os.path.dirname(_SIM_BIN),
             name='Sim_Chrono',
             output='screen',
             additional_env=run_env,

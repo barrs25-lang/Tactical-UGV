@@ -1,6 +1,8 @@
 # Tactical-UGV
 Tactical UGV codebase with MPC controller for Roboracer platform
 
+Reference [README](sim/chrono/README.md) at to build the docker container necessary for simulation 
+
 ## ROS Graph Autonomous Stack Architecture for UGV with F1tenth Stack
 ![alt text](Images/UGV_ROS_Stack.png)
 
